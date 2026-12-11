@@ -204,26 +204,12 @@ namespace Radar
         {
             if (configured > 0f) return configured;
 
-            // 自动倍率 = 「屏幕物理宽度 / 1080p 基准」÷「系统缩放」。
-            // 效果：无论 Windows 缩放是 100% 还是 150/200%，界面在 4K 屏上的
-            // 物理尺寸都保持在 1080p 的 ~1.3 倍，足够清晰可读。
-            // 旧版只在 dpi<=96 时放大，4K@150% 会被跳过——这是不可读的根因。
-            float physW = 1920f;
-            uint dpi = 96;
-            try
-            {
-                foreach (var sc in Screen.AllScreens)
-                    if (sc.Bounds.Width > physW) physW = sc.Bounds.Width;
-            }
-            catch { }
-            try { dpi = Nat.GetDpiForSystem(); } catch { }
-
-            float need = physW / 1920f * 1.3f;   // 4K -> 2.6x 目标视觉倍率
-            float have = dpi / 96f;              // 系统已经缩放的倍数
-            float f = need / have;
-            if (f < 1f) f = 1f;
-            if (f > 3f) f = 3f;
-            return f;
+            // 自动 = 完全跟随 Windows 的 DPI 缩放（回到原版观感）。
+            // 曾经按「最宽那块屏」算出一个全局固定倍率（4K 上约 1.73x），
+            // 但窗口被拖到 1080p 副屏时仍套着它，导致两块屏都偏大。
+            // S = DeviceDpi/96 已经能正确跟随每块屏的缩放，无需再叠倍率。
+            // 4K 上想更大，用设置面板的「界面大小」手动选 125/150/200%。
+            return 1f;
         }
 
         public static float Cycle(float configured)
@@ -566,6 +552,7 @@ namespace Radar
         public int? Percent;
         public int? Voltage;
         public bool Charging;
+        public bool Full;          // 固件明确报告已充满（0x1001 flags 低3位==1）
         public string Name;
         public string Source;
     }
@@ -856,6 +843,7 @@ namespace Radar
                             Voltage = mv,
                             // bit7=外接电源；低3位 0=充电中 1=满 2=未充电
                             Charging = extPower && chgStatus == 0,
+                            Full = extPower && chgStatus == 1,
                             Name = DeviceName(h, devIdx),
                             Source = critical ? "0x1001严重低电" : "0x1001估算"
                         };
@@ -943,6 +931,12 @@ namespace Radar
         int? _sPct;
         DateTime _sAt;
 
+        // 充电计时估算：USB 浮充电压恒被拉到 ~4.2V，电压曲线必然误报 100%。
+        // 改为「插电瞬间的真实电量 + 时长 × 速率」，封顶 99%，固件报满才 100%。
+        int? _chargeFromPct;
+        DateTime _chargeFromAt;
+        const double ChargeRatePerHour = 40.0;   // G502 LIGHTSPEED 满充约 2.5h → ~40%/h
+
         /// <summary>在线时是否用最后一次读数继续显示（休眠/关闭都保留）。</summary>
         public bool HasValue { get { return LastPercent != null; } }
 
@@ -964,15 +958,49 @@ namespace Radar
             {
                 bool wasCharging = Charging;
                 Charging = bi.Charging;
-                LastPercent = bi.Percent;
-                Percent = bi.Percent;
                 if (!string.IsNullOrEmpty(bi.Name)) Name = bi.Name;
                 Source = bi.Source;
                 LastOkAt = now;
                 _firstFail = DateTime.MinValue;
-                State = bi.Charging ? BatState.Charging : BatState.Online;
 
-                UpdateRate(bi.Percent.Value, now);
+                int shown;
+                if (bi.Full)
+                {
+                    // 固件明确报满：真 100%，清掉估算基线
+                    shown = 100;
+                    _chargeFromPct = null;
+                }
+                else if (bi.Charging)
+                {
+                    // 充电中：不用虚高电压百分比，改用计时估算。
+                    // 刚插电时以上一次真实读数为起点；之后按速率线性增长。
+                    if (!wasCharging)
+                    {
+                        _chargeFromPct = LastPercent ?? bi.Percent;  // 插电前最后的真实电量
+                        _chargeFromAt = now;
+                    }
+                    if (_chargeFromPct == null)
+                    {
+                        _chargeFromPct = bi.Percent;
+                        _chargeFromAt = now;
+                    }
+                    double hours = Math.Max(0, (now - _chargeFromAt).TotalHours);
+                    shown = (int)Math.Round(_chargeFromPct.Value + hours * ChargeRatePerHour);
+                    if (shown > 99) shown = 99;       // 没报满就绝不显示 100%
+                    if (shown < _chargeFromPct.Value) shown = _chargeFromPct.Value;
+                }
+                else
+                {
+                    // 未充电：电压曲线可信，直接用
+                    shown = bi.Percent.Value;
+                    _chargeFromPct = null;
+                }
+
+                LastPercent = shown;
+                Percent = shown;
+                State = Charging ? BatState.Charging : BatState.Online;
+
+                UpdateRate(shown, now);
                 if (!bi.Charging || wasCharging != bi.Charging) _sPct = null;
                 return;
             }
@@ -1022,10 +1050,8 @@ namespace Radar
                 switch (State)
                 {
                     case BatState.Charging:
-                        string r = RatePerHour != null && RatePerHour.Value >= 1
-                            ? "，约 " + Math.Round(RatePerHour.Value) + "%/小时"
-                            : "";
-                        return nm + " " + Percent + "% 充电中" + r;
+                        // 充电时电压虚高，显示的是按时间估算的电量，明确标注避免误导
+                        return nm + " 充电中，约 " + Percent + "%（按时间估算，非实时电压）";
                     case BatState.Online:
                         string low = Percent != null && Percent.Value <= 20 ? "（低电量）" : "";
                         return nm + " " + Percent + "%" + low;
