@@ -976,12 +976,14 @@ namespace Radar
                     // 刚插电时以上一次真实读数为起点；之后按速率线性增长。
                     if (!wasCharging)
                     {
-                        _chargeFromPct = LastPercent ?? bi.Percent;  // 插电前最后的真实电量
+                        // 插电前最后的真实电量；若雷达是在充电中才启动（无历史），
+                        // 保守从 0 起算——低估好过拿虚高电压当起点的假 100%。
+                        _chargeFromPct = LastPercent ?? 0;
                         _chargeFromAt = now;
                     }
                     if (_chargeFromPct == null)
                     {
-                        _chargeFromPct = bi.Percent;
+                        _chargeFromPct = 0;
                         _chargeFromAt = now;
                     }
                     double hours = Math.Max(0, (now - _chargeFromAt).TotalHours);
