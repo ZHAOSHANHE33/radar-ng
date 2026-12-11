@@ -1,0 +1,4 @@
+PySide6-Essentials==6.12.1
+psutil>=5.9
+hidapi>=0.14
+pyinstaller>=6.0
