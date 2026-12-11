@@ -676,7 +676,26 @@ namespace Radar
         protected override void WndProc(ref Message m)
         {
             base.WndProc(ref m);
-            if (m.Msg == 0x0219) BatWake.Set();   // WM_DEVICECHANGE
+            if (m.Msg == 0x0219) BatWake.Set();                   // WM_DEVICECHANGE
+            if (m.Msg == 0x02E0)                                  // WM_DPICHANGED
+            {
+                try { BeginInvoke(new Action(Relayout)); } catch { }
+            }
+        }
+
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            Relayout();
+        }
+
+        /// <summary>DPI 变了（拖到另一块屏 / 改缩放）：S 变了，尺寸、槽宽、贴边位置全部要重算。</summary>
+        void Relayout()
+        {
+            ApplySize();
+            if (_docked) SetDockOpen(!_collapsed);
+            Render();
+            Push();
         }
 
         protected override void OnShown(EventArgs e)
@@ -1093,6 +1112,23 @@ namespace Radar
         {
             try { if (_dirty) { _cfg.Save(); } } catch { }
             Application.Exit();
+        }
+
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            EnsureSize(CARD_W, CARD_H, 16f, 16f);
+            Render();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == 0x02E0)      // WM_DPICHANGED
+            {
+                try { BeginInvoke(new Action(delegate { EnsureSize(CARD_W, CARD_H, 16f, 16f); Render(); })); }
+                catch { }
+            }
         }
 
         void SetOpacityFromX(float x)
