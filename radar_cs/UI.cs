@@ -137,7 +137,7 @@ namespace Radar
         {
             Cfg = AppCfg.Load();
             T = Theme.Get(Cfg.Theme);
-            Text = "系统雷达";
+            Text = "雷达";
             TopMost = Cfg.AlwaysOnTop;
 
             if (!string.IsNullOrEmpty(Cfg.Nic)) _net.NicName = Cfg.Nic;
@@ -605,7 +605,7 @@ namespace Radar
     // ==================== 设置面板 ====================
     internal class SettingsForm : LayeredForm
     {
-        const float CARD_W = 234f, CARD_H = 369f;
+        const float CARD_W = 234f, CARD_H = 396f;
 
         readonly AppCfg _cfg;
         readonly BarForm _owner;
@@ -672,26 +672,30 @@ namespace Radar
                 g.DrawLine(pen, x + 2f * s, y + h, x + w - 2f * s, y + h);
         }
 
+        // 开关样式参照软媒雷达：43×23 实心胶囊 + 19px 白球，颜色取样一致
+        const float TG_W = 43f, TG_H = 23f;
+        const float TG_GAP = 5f;               // 行间距（胶囊之间）
+
         void Toggle(Graphics g, float x, float y, bool on, Action act)
         {
             float s = S;
-            var r = new RectangleF(x, y, 38f * s, 21f * s);
-            if (on)
-            {
-                using (var p = Dw.Squircle(r, 10.5f * s))
-                using (var lg = new LinearGradientBrush(
-                    new PointF(r.Left, r.Top), new PointF(r.Right, r.Bottom), _t.Accent0, _t.Accent1))
-                    g.FillPath(lg, p);
-            }
-            else
-            {
-                using (var p = Dw.Squircle(r, 10.5f * s))
-                using (var br = new SolidBrush(Color.FromArgb(215, 211, 218, 228)))
-                    g.FillPath(br, p);
-            }
-            float cx = on ? r.Right - 10.5f * s : r.Left + 10.5f * s;
+            var r = new RectangleF(x, y, TG_W * s, TG_H * s);
+
+            Color track = on ? ColorTranslator.FromHtml("#2D97DE")
+                             : ColorTranslator.FromHtml("#A9A9A9");
+            using (var p = Dw.Pill(r))
+            using (var br = new SolidBrush(track))
+                g.FillPath(br, p);
+
+            float d = 19f * s, inset = 2f * s;
+            float kx = on ? r.Right - inset - d : r.Left + inset;
+            var kn = new RectangleF(kx, r.Top + inset, d, d);
+
+            // 球外围一圈极淡的暗边（原图球与轨道之间有 1px 过渡）
+            using (var sh = new SolidBrush(Color.FromArgb(30, 0, 0, 0)))
+                g.FillEllipse(sh, kn.X - 1f * s, kn.Y - 1f * s, d + 2f * s, d + 2f * s);
             using (var br = new SolidBrush(Color.White))
-                g.FillEllipse(br, cx - 7.5f * s, r.Top + 3f * s, 15f * s, 15f * s);
+                g.FillEllipse(br, kn);
 
             var hit = r;
             hit.Inflate(4f * s, 5f * s);
@@ -733,29 +737,33 @@ namespace Radar
             var fSmall = Fonts.Get(11.5f * s);
 
             // ---- 分组1：开关 ----
-            float h1 = 75f * s;
+            float pitch = (TG_H + TG_GAP) * s;
+            float h1 = (6f + TG_H * 3f + TG_GAP * 2f + 6f) * s;   // 3 行开关 + 上下留白
             Sec(g, x, y, w, h1);
             float ry = y + 6f * s;
+            float tgX = x + w - 11f * s - TG_W * s;
+            float lbW = w - 70f * s;
+
             Dw.Text(g, "始终置顶显示", fTitle, _t.Title,
-                new RectangleF(x + 11f * s, ry, w - 60f * s, 21f * s),
+                new RectangleF(x + 11f * s, ry, lbW, TG_H * s),
                 StringAlignment.Near, StringAlignment.Center);
-            Toggle(g, x + w - 11f * s - 38f * s, ry, _cfg.AlwaysOnTop, delegate
+            Toggle(g, tgX, ry, _cfg.AlwaysOnTop, delegate
             {
                 _cfg.AlwaysOnTop = !_cfg.AlwaysOnTop; _dirty = true; Render();
             });
-            ry += 21f * s;
+            ry += pitch;
             Dw.Text(g, "贴边时收起", fTitle, _t.Title,
-                new RectangleF(x + 11f * s, ry, w - 60f * s, 21f * s),
+                new RectangleF(x + 11f * s, ry, lbW, TG_H * s),
                 StringAlignment.Near, StringAlignment.Center);
-            Toggle(g, x + w - 11f * s - 38f * s, ry, _cfg.EdgeCollapse, delegate
+            Toggle(g, tgX, ry, _cfg.EdgeCollapse, delegate
             {
                 _cfg.EdgeCollapse = !_cfg.EdgeCollapse; _dirty = true; Render();
             });
-            ry += 21f * s;
+            ry += pitch;
             Dw.Text(g, "开机自动启动", fTitle, _t.Title,
-                new RectangleF(x + 11f * s, ry, w - 60f * s, 21f * s),
+                new RectangleF(x + 11f * s, ry, lbW, TG_H * s),
                 StringAlignment.Near, StringAlignment.Center);
-            Toggle(g, x + w - 11f * s - 38f * s, ry, _cfg.AutoStart, delegate
+            Toggle(g, tgX, ry, _cfg.AutoStart, delegate
             {
                 _cfg.AutoStart = !_cfg.AutoStart;
                 // 写注册表失败时回滚，开关保持关闭状态
@@ -864,7 +872,7 @@ namespace Radar
             y += h3 + 7f * s;
 
             // ---- 分组4：显示项目（2×2）----
-            float h4 = 56f * s;
+            float h4 = 80f * s;
             Sec(g, x, y, w, h4);
             Dw.Text(g, "显示项目", fSub, _t.Sub,
                 new RectangleF(x + 11f * s, y + 4f * s, w - 22f * s, 14f * s),
@@ -882,7 +890,7 @@ namespace Radar
             for (int i = 0; i < 4; i++)
             {
                 float cx0 = x + 11f * s + (i % 2) * cw;
-                float cy0 = y + 21f * s + (i / 2) * 17f * s;
+                float cy0 = y + 21f * s + (i / 2) * pitch;
                 int k = i;
                 Toggle(g, cx0, cy0, getters[i](), delegate
                 {
@@ -896,7 +904,7 @@ namespace Radar
                     _dirty = true; Render();
                 });
                 Dw.Text(g, labels[i], fSmall, _t.Title,
-                    new RectangleF(cx0 + 43f * s, cy0, cw - 43f * s, 21f * s),
+                    new RectangleF(cx0 + (TG_W + 7f) * s, cy0, cw - (TG_W + 7f) * s, TG_H * s),
                     StringAlignment.Near, StringAlignment.Center);
             }
             y += h4 + 9f * s;
@@ -906,7 +914,7 @@ namespace Radar
             using (var lg = new LinearGradientBrush(
                 new PointF(br2.Left, br2.Top), new PointF(br2.Right, br2.Bottom),
                 _t.Accent0, _t.Accent1))
-            using (var p = Dw.Squircle(br2, 16f * s))
+            using (var p = Dw.Pill(br2))
                 g.FillPath(lg, p);
             Dw.Text(g, "完成", Fonts.Get(13f * s, true), Color.White, br2,
                 StringAlignment.Center, StringAlignment.Center);
