@@ -1,0 +1,795 @@
+// UI.cs — 分层窗口基类 / 悬浮条 / 设置面板（全部 GDI+ 自绘）
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Windows.Forms;
+
+namespace Radar
+{
+    // ==================== 每像素透明的分层窗口 ====================
+    internal class LayeredForm : Form
+    {
+        protected Bitmap Canvas;
+        protected byte GlobalAlpha = 255;
+
+        public LayeredForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            SetStyle(ControlStyles.Opaque, true);
+            SetStyle(ControlStyles.OptimizedDoubleBuffer, false);
+            BackColor = Color.Black;
+        }
+
+        protected float S { get { return DeviceDpi / 96f; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x00080000;   // WS_EX_LAYERED
+                cp.ExStyle |= 0x00000080;   // WS_EX_TOOLWINDOW（不进 Alt+Tab）
+                return cp;
+            }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+        protected override void OnPaint(PaintEventArgs e) { }
+
+        protected void NewCanvas(int w, int h)
+        {
+            if (w <= 0 || h <= 0) return;
+            if (Canvas == null || Canvas.Width != w || Canvas.Height != h)
+            {
+                if (Canvas != null) Canvas.Dispose();
+                Canvas = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                ClientSize = new Size(w, h);
+            }
+        }
+
+        protected void EnsureSize(float baseW, float baseH, float padX, float padY)
+        {
+            NewCanvas((int)Math.Round((baseW + padX) * S),
+                      (int)Math.Round((baseH + padY) * S));
+        }
+
+        protected void Push()
+        {
+            if (Canvas == null || !IsHandleCreated) return;
+
+            IntPtr screenDc = Nat.GetDC(IntPtr.Zero);
+            IntPtr memDc = Nat.CreateCompatibleDC(screenDc);
+            IntPtr hBmp = Canvas.GetHbitmap(Color.FromArgb(0));
+            IntPtr old = Nat.SelectObject(memDc, hBmp);
+            try
+            {
+                var size = new Nat.SIZE(Canvas.Width, Canvas.Height);
+                var src = new Nat.POINT(0, 0);
+                var dst = new Nat.POINT(Left, Top);
+                var blend = new Nat.BLENDFUNCTION
+                {
+                    BlendOp = 0, BlendFlags = 0,
+                    SourceConstantAlpha = GlobalAlpha, AlphaFormat = 1
+                };
+                Nat.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc,
+                    ref src, 0, ref blend, 2 /*ULW_ALPHA*/);
+            }
+            finally
+            {
+                Nat.SelectObject(memDc, old);
+                Nat.DeleteObject(hBmp);
+                Nat.DeleteDC(memDc);
+                Nat.ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Canvas == null) NewCanvas(Width, Height);
+        }
+    }
+
+    // ==================== 悬浮条 ====================
+    internal class BarForm : LayeredForm
+    {
+        // 96 DPI 基准尺寸
+        const float CARD_W = 245f, CARD_H = 42f;
+        const float PAD_L = 9f, PAD_R = 5f;
+        const float SHADOW_L = 7f, SHADOW_T = 6f, SHADOW_R = 7f, SHADOW_B = 9f;
+
+        public AppCfg Cfg;
+        public Theme T;
+        readonly NetStat _net = new NetStat();
+        readonly Timer _timer = new Timer();
+        readonly ToolTip _tip = new ToolTip();
+        BatteryInfo _bat;
+
+        float _cpu, _mem;
+        double _memUsed, _memTotal;
+        Point _drag;
+        bool _dragging;
+
+        string _cpuOv, _memOv;
+        DateTime _ovUntil = DateTime.MinValue;
+
+        // 可点击区域
+        RectangleF _hitCpu, _hitMem;
+        bool _hitCpuOn, _hitMemOn;
+
+        public BarForm()
+        {
+            Cfg = AppCfg.Load();
+            T = Theme.Get(Cfg.Theme);
+            Text = "系统雷达";
+            TopMost = Cfg.AlwaysOnTop;
+
+            if (!string.IsNullOrEmpty(Cfg.Nic)) _net.NicName = Cfg.Nic;
+            else _net.AutoPick();
+
+            _timer.Interval = Math.Max(400, Cfg.RefreshMs);
+            _timer.Tick += delegate
+            {
+                Sample();
+                if (DateTime.Now > _ovUntil) { _cpuOv = null; _memOv = null; }
+                Render();
+            };
+            _timer.Start();
+
+            Sample();
+        }
+
+        void ApplySize()
+        {
+            EnsureSize(CARD_W, CARD_H, SHADOW_L + SHADOW_R, SHADOW_T + SHADOW_B);
+            GlobalAlpha = (byte)Math.Max(60, Math.Min(255, Cfg.Opacity * 255 / 100));
+        }
+
+        public void Reload()
+        {
+            Cfg = Cfg.Load();
+            T = Theme.Get(Cfg.Theme);
+            TopMost = Cfg.AlwaysOnTop;
+            _timer.Interval = Math.Max(400, Cfg.RefreshMs);
+            _net.NicName = string.IsNullOrEmpty(Cfg.Nic) ? "自动" : Cfg.Nic;
+            if (_net.NicName == "自动") _net.AutoPick();
+            ApplySize();
+            Render();
+        }
+
+        void Sample()
+        {
+            _cpu = SysMon.CpuPercent();
+            _mem = SysMon.MemPercent(out _memUsed, out _memTotal);
+            _net.Sample();
+        }
+
+        public void TriggerCpu()
+        {
+            int freed;
+            List<string> det;
+            int n = Ops.LowerCpu(out freed, out det);
+            _cpuOv = "-" + Math.Max(1, freed) + "%";
+            _ovUntil = DateTime.Now.AddSeconds(2.2);
+            _tip.SetToolTip(this, "已降低 " + n + " 个高占用进程优先级（约 " + freed + "%）");
+            Sample();
+            Render();
+        }
+
+        public void TriggerMem()
+        {
+            long freed;
+            int n = Ops.ReleaseMemory(out freed);
+            _memOv = "+" + (freed / 1048576) + "M";
+            _ovUntil = DateTime.Now.AddSeconds(2.2);
+            _tip.SetToolTip(this, "已清理 " + n + " 个进程工作集，释放约 " + (freed / 1048576) + " MB");
+            Sample();
+            Render();
+        }
+
+        // ---------------- 绘制 ----------------
+        void Render()
+        {
+            if (Canvas == null) ApplySize();
+            using (var g = Graphics.FromImage(Canvas))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.Clear(Color.Transparent);
+                DrawAll(g);
+            }
+            Push();
+        }
+
+        void DrawAll(Graphics g)
+        {
+            float s = S;
+            var card = new RectangleF(SHADOW_L * s, SHADOW_T * s, CARD_W * s, CARD_H * s);
+            float radius = 15f * s;
+
+            Dw.SoftShadow(g, card, radius, 5, 2.4f * s, Color.FromArgb(90, 45, 85, 145));
+            Dw.Card(g, card, T, radius);
+
+            float cy = card.Top + card.Height / 2f;
+            float x = card.Left + PAD_L * s;
+
+            bool anyBefore = false;
+
+            // --- CPU ---
+            if (Cfg.ShowCpu)
+            {
+                var fTag = Fonts.Get(10.5f * s);
+                var fVal = Fonts.Get(19f * s, true);
+                string tag = "CPU";
+                string val = _cpuOv ?? (((int)Math.Round(_cpu)) + "%");
+
+                float tw = Dw.Measure(g, tag, fTag).Width;
+                float vw = Dw.Measure(g, val, fVal).Width;
+                float w = Math.Max(tw + 11f * s, vw) + 1f;
+
+                DrawMetric(g, x, cy, tag, val, T.Cpu0, T.Cpu1, T.Accent0, w, fTag, fVal);
+                _hitCpu = new RectangleF(x, card.Top, w, card.Height);
+                _hitCpuOn = true;
+                x += w + 8f * s;
+                anyBefore = true;
+            }
+            else _hitCpuOn = false;
+
+            if (anyBefore && (Cfg.ShowMem || Cfg.ShowNet || Cfg.ShowBattery))
+            {
+                DrawVLine(g, x, cy, s); x += 8f * s;
+                anyBefore = false;
+            }
+
+            // --- 内存 ---
+            if (Cfg.ShowMem)
+            {
+                var fTag = Fonts.Get(10.5f * s);
+                var fVal = Fonts.Get(19f * s, true);
+                string tag = "内存";
+                string val = _memOv ?? (((int)Math.Round(_mem)) + "%");
+
+                float tw = Dw.Measure(g, tag, fTag).Width;
+                float vw = Dw.Measure(g, val, fVal).Width;
+                float w = Math.Max(tw + 11f * s, vw) + 1f;
+
+                DrawMetric(g, x, cy, tag, val, T.Mem0, T.Mem1, T.Mem0, w, fTag, fVal);
+                _hitMem = new RectangleF(x, card.Top, w, card.Height);
+                _hitMemOn = true;
+                x += w + 8f * s;
+                anyBefore = true;
+            }
+            else _hitMemOn = false;
+
+            if (anyBefore && (Cfg.ShowNet || Cfg.ShowBattery))
+            {
+                DrawVLine(g, x, cy, s); x += 8f * s;
+                anyBefore = false;
+            }
+
+            // --- 流量 ---
+            if (Cfg.ShowNet)
+            {
+                var f = Fonts.Get(10.5f * s);
+                string upS = "↑ " + NetStat.Fmt(_net.UpBytes);
+                string dnS = "↓ " + NetStat.Fmt(_net.DownBytes);
+                float w = Math.Max(Dw.Measure(g, upS, f).Width, Dw.Measure(g, dnS, f).Width) + 1f;
+                float lh = 14.5f * s;
+                float top = cy - lh;
+
+                Dw.Text(g, upS, f, T.Sub, new RectangleF(x, top, w + 6, lh),
+                    StringAlignment.Near, StringAlignment.Center);
+                Dw.Text(g, dnS, f, T.Title, new RectangleF(x, top + lh, w + 6, lh),
+                    StringAlignment.Near, StringAlignment.Center);
+
+                x += w + 8f * s;
+                anyBefore = true;
+            }
+
+            if (anyBefore && Cfg.ShowBattery)
+            {
+                DrawVLine(g, x, cy, s); x += 8f * s;
+            }
+
+            // --- 电量环 ---
+            if (Cfg.ShowBattery)
+            {
+                float d = 34f * s;
+                var ring = new RectangleF(x, cy - d / 2f, d, d);
+                DrawRing(g, ring, s);
+                x += d;
+            }
+
+        }
+
+        void DrawMetric(Graphics g, float x, float cy, string tag, string val,
+            Color c0, Color c1, Color valColor, float w, Font fTag, Font fVal)
+        {
+            float s = S;
+            float lh = 14f * s;
+            float vh = 25f * s;
+            float totalH = lh + vh;
+            float top = cy - totalH / 2f + 0.5f;
+
+            // 圆点
+            float d = 6f * s;
+            var dotR = new RectangleF(x, top + (lh - d) / 2f, d, d);
+            using (var lg = new LinearGradientBrush(
+                new PointF(dotR.Left, dotR.Top), new PointF(dotR.Right, dotR.Bottom), c0, c1))
+                g.FillEllipse(lg, dotR);
+
+            // 标签
+            Dw.Text(g, tag, fTag, T.Sub, new RectangleF(x + d + 4f * s, top, w, lh),
+                StringAlignment.Near, StringAlignment.Center);
+
+            // 数值
+            Dw.Text(g, val, fVal, valColor, new RectangleF(x - 0.5f * s, top + lh - 3f * s, w + 4, vh),
+                StringAlignment.Near, StringAlignment.Center);
+        }
+
+        void DrawVLine(Graphics g, float x, float cy, float s)
+        {
+            using (var pen = new Pen(Color.FromArgb(150, T.Line), 1f))
+                g.DrawLine(pen, x, cy - 12f * s, x, cy + 12f * s);
+        }
+
+        void DrawRing(Graphics g, RectangleF r, float s)
+        {
+            float w = 3.3f * s;
+            var arcR = new RectangleF(r.Left + w / 2, r.Top + w / 2, r.Width - w, r.Height - w);
+
+            using (var pen = new Pen(Color.FromArgb(55, 120, 145, 190), w))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawArc(pen, arcR, 0, 360);
+            }
+
+            Color ring, txt;
+            int? pct = _bat != null ? _bat.Percent : null;
+            bool charging = _bat != null && _bat.Charging;
+
+            if (pct == null) { ring = Color.FromArgb(200, 194, 204, 218); txt = Color.FromArgb(160, 154, 167, 186); }
+            else if (charging) { ring = ColorTranslator.FromHtml("#31c76a"); txt = ColorTranslator.FromHtml("#2a8f5a"); }
+            else if (pct.Value <= 20) { ring = ColorTranslator.FromHtml("#ff5d5d"); txt = ColorTranslator.FromHtml("#c0392b"); }
+            else if (pct.Value < 50) { ring = ColorTranslator.FromHtml("#ffae1a"); txt = ColorTranslator.FromHtml("#b8791a"); }
+            else { ring = ColorTranslator.FromHtml("#31c76a"); txt = ColorTranslator.FromHtml("#26945f"); }
+
+            if (pct != null && pct.Value > 0)
+            {
+                using (var pen = new Pen(ring, w))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawArc(pen, arcR, -90, 360f * Math.Min(pct.Value, 100) / 100f);
+                }
+            }
+
+            var f = Fonts.Get((pct != null ? 13f : 11f) * s, true);
+            Dw.Text(g, pct != null ? pct.Value.ToString() : "--", f, txt, r,
+                StringAlignment.Center, StringAlignment.Center);
+        }
+
+        // ---------------- 交互 ----------------
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                _drag = e.Location;
+                _dragging = false;
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (e.Button == MouseButtons.Left && !_dragging)
+            {
+                if (Math.Abs(e.X - _drag.X) > 2 || Math.Abs(e.Y - _drag.Y) > 2) _dragging = true;
+            }
+            if (_dragging)
+            {
+                var p = PointToScreen(e.Location);
+                Location = new Point(p.X - _drag.X, p.Y - _drag.Y);
+                Push();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging) { _dragging = false; SavePos(); return; }
+
+            if (e.Button == MouseButtons.Left)
+            {
+                if (_hitCpuOn && _hitCpu.Contains(e.X, e.Y)) { TriggerCpu(); return; }
+                if (_hitMemOn && _hitMem.Contains(e.X, e.Y)) { TriggerMem(); return; }
+            }
+        }
+
+        void SavePos()
+        {
+            Cfg.X = Left;
+            Cfg.Y = Top;
+            Cfg.Save();
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            if (e.Button == MouseButtons.Left) TriggerCpu();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            Cfg.Opacity += e.Delta > 0 ? 4 : -4;
+            if (Cfg.Opacity > 100) Cfg.Opacity = 100;
+            if (Cfg.Opacity < 35) Cfg.Opacity = 35;
+            GlobalAlpha = (byte)Math.Max(60, Math.Min(255, Cfg.Opacity * 255 / 100));
+            Render();
+            Cfg.Save();
+        }
+
+        SettingsForm _dlg;
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            if (e.Button == MouseButtons.Right)
+            {
+                if (_dlg == null || _dlg.IsDisposed) _dlg = new SettingsForm(Cfg, this);
+                var p = PointToScreen(new Point(Width - 10, Height - 6));
+                _dlg.ShowAt(p);
+            }
+        }
+
+        public void UpdateBattery(BatteryInfo bi)
+        {
+            _bat = bi;
+            Render();
+            string tip = "鼠标电量: --";
+            if (bi != null && bi.Percent != null)
+                tip = (bi.Name ?? "鼠标") + ": " + bi.Percent + "%"
+                      + (bi.Charging ? "（充电中）" : "")
+                      + "  来源 " + bi.Source;
+            else
+                tip = "未检测到罗技接收器（插上接收器并唤醒鼠标，或退出 G HUB 后再试）";
+            _tip.SetToolTip(this, tip);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            ApplySize();
+            if (Cfg.X >= 0 && Cfg.Y >= 0) Location = new Point(Cfg.X, Cfg.Y);
+            else
+            {
+                var wa = Screen.PrimaryScreen.WorkingArea;
+                Location = new Point(wa.Right - Width - 40, wa.Top + 40);
+            }
+            Render();
+        }
+    }
+
+    // ==================== 设置面板 ====================
+    internal class SettingsForm : LayeredForm
+    {
+        const float CARD_W = 218f, CARD_H = 336f;
+
+        readonly AppCfg _cfg;
+        readonly BarForm _owner;
+        Theme _t;
+
+        struct Hit
+        {
+            public RectangleF R;
+            public Action A;
+        }
+        readonly List<Hit> _hits = new List<Hit>();
+
+        string[] _nics;
+        bool _dirty;
+
+        public SettingsForm(AppCfg cfg, BarForm owner)
+        {
+            _cfg = cfg;
+            _owner = owner;
+            _t = Theme.Get(cfg.Theme);
+            TopMost = true;
+            _nics = NetStat.ListNics();
+        }
+
+        public void ShowAt(Point screenPt)
+        {
+            EnsureSize(CARD_W, CARD_H, 16f, 16f);
+            var wa = Screen.FromPoint(screenPt).WorkingArea;
+            int x = screenPt.X - Width;
+            int y = screenPt.Y - Height;
+            if (x < wa.Left) x = wa.Left;
+            if (y < wa.Top) y = wa.Top;
+            if (x + Width > wa.Right) x = wa.Right - Width;
+            if (y + Height > wa.Bottom) y = wa.Bottom - Height;
+            Location = new Point(x, y);
+            Show();
+            Render();
+            Activate();
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (!IsDisposed) Close();
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            base.OnClosed(e);
+            if (_dirty)
+            {
+                _cfg.Save();
+                _owner.Reload();
+            }
+        }
+
+        void Sec(Graphics g, float x, float y, float w, float h)
+        {
+            using (var p = Dw.Squircle(new RectangleF(x, y, w, h), 13f * S))
+            using (var br = new SolidBrush(_t.Dark
+                ? Color.FromArgb(24, 255, 255, 255)
+                : Color.FromArgb(140, 255, 255, 255)))
+                g.FillPath(br, p);
+        }
+
+        void Toggle(Graphics g, float x, float y, bool on, Action act)
+        {
+            float s = S;
+            var r = new RectangleF(x, y, 38f * s, 21f * s);
+            if (on)
+            {
+                using (var p = Dw.Squircle(r, 10.5f * s))
+                using (var lg = new LinearGradientBrush(
+                    new PointF(r.Left, r.Top), new PointF(r.Right, r.Bottom), _t.Accent0, _t.Accent1))
+                    g.FillPath(lg, p);
+            }
+            else
+            {
+                using (var p = Dw.Squircle(r, 10.5f * s))
+                using (var br = new SolidBrush(Color.FromArgb(215, 211, 218, 228)))
+                    g.FillPath(br, p);
+            }
+            float cx = on ? r.Right - 10.5f * s : r.Left + 10.5f * s;
+            using (var br = new SolidBrush(Color.White))
+                g.FillEllipse(br, cx - 7.5f * s, r.Top + 3f * s, 15f * s, 15f * s);
+
+            _hits.Add(new Hit { R = r, A = act });
+        }
+
+        void Render()
+        {
+            if (Canvas == null) EnsureSize(CARD_W, CARD_H, 16f, 16f);
+            _hits.Clear();
+            _t = Theme.Get(_cfg.Theme);
+
+            using (var g = Graphics.FromImage(Canvas))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.Clear(Color.Transparent);
+                Draw(g);
+            }
+            Push();
+        }
+
+        void Draw(Graphics g)
+        {
+            float s = S;
+            float ox = 8f * s, oy = 8f * s;
+            var card = new RectangleF(ox, oy, CARD_W * s, CARD_H * s);
+            float radius = 17f * s;
+
+            Dw.SoftShadow(g, card, radius, 5, 2.4f * s, Color.FromArgb(80, 45, 85, 145));
+            Dw.Card(g, card, _t, radius);
+
+            float x = card.Left + 12f * s;
+            float w = card.Width - 24f * s;
+            float y = card.Top + 11f * s;
+
+            var fTitle = Fonts.Get(13f * s);
+            var fSub = Fonts.Get(12f * s);
+            var fSmall = Fonts.Get(11.5f * s);
+
+            // ---- 分组1：开关 ----
+            float h1 = 54f * s;
+            Sec(g, x, y, w, h1);
+            float ry = y + 6f * s;
+            Dw.Text(g, "始终置顶显示", fTitle, _t.Title,
+                new RectangleF(x + 11f * s, ry, w - 60f * s, 21f * s),
+                StringAlignment.Near, StringAlignment.Center);
+            Toggle(g, x + w - 11f * s - 38f * s, ry, _cfg.AlwaysOnTop, delegate
+            {
+                _cfg.AlwaysOnTop = !_cfg.AlwaysOnTop; _dirty = true; Render();
+            });
+            ry += 21f * s;
+            Dw.Text(g, "贴边时收起", fTitle, _t.Title,
+                new RectangleF(x + 11f * s, ry, w - 60f * s, 21f * s),
+                StringAlignment.Near, StringAlignment.Center);
+            Toggle(g, x + w - 11f * s - 38f * s, ry, _cfg.EdgeCollapse, delegate
+            {
+                _cfg.EdgeCollapse = !_cfg.EdgeCollapse; _dirty = true; Render();
+            });
+            y += h1 + 7f * s;
+
+            // ---- 分组2：配色 ----
+            float h2 = 54f * s;
+            Sec(g, x, y, w, h2);
+            Dw.Text(g, "悬浮条配色", fSub, _t.Sub,
+                new RectangleF(x + 11f * s, y + 5f * s, w - 22f * s, 15f * s),
+                StringAlignment.Near, StringAlignment.Center);
+            float dx = x + 11f * s;
+            float dy = y + 24f * s;
+            for (int i = 0; i < Theme.All.Length; i++)
+            {
+                var th = Theme.All[i];
+                var cr = new RectangleF(dx, dy, 21f * s, 21f * s);
+                using (var lg = new LinearGradientBrush(
+                    new PointF(cr.Left, cr.Top), new PointF(cr.Right, cr.Bottom), th.Accent0, th.Accent1))
+                    g.FillEllipse(lg, cr);
+                if (i == _cfg.Theme)
+                {
+                    using (var pen = new Pen(Color.White, 2f * s))
+                        g.DrawEllipse(pen, cr.Left - 0.5f, cr.Top - 0.5f, cr.Width + 1, cr.Height + 1);
+                    using (var pen = new Pen(Color.FromArgb(70, th.Accent0), 1.2f * s))
+                        g.DrawEllipse(pen, cr.Left - 2.5f * s, cr.Top - 2.5f * s,
+                            cr.Width + 5f * s, cr.Height + 5f * s);
+                }
+                int idx = i;
+                _hits.Add(new Hit
+                {
+                    R = new RectangleF(cr.Left - 3f * s, cr.Top - 3f * s,
+                                       cr.Width + 6f * s, cr.Height + 6f * s),
+                    A = delegate { _cfg.Theme = idx; _dirty = true; Render(); }
+                });
+                dx += 27f * s;
+            }
+            y += h2 + 7f * s;
+
+            // ---- 分组3：网卡 + 透明度 ----
+            float h3 = 76f * s;
+            Sec(g, x, y, w, h3);
+            Dw.Text(g, "流量网卡（点击切换）", fSub, _t.Sub,
+                new RectangleF(x + 11f * s, y + 5f * s, w - 22f * s, 15f * s),
+                StringAlignment.Near, StringAlignment.Center);
+
+            string cur = string.IsNullOrEmpty(_cfg.Nic) ? "自动选择" : _cfg.Nic;
+            var nr = new RectangleF(x + 11f * s, y + 21f * s, w - 22f * s, 23f * s);
+            using (var p = Dw.Squircle(nr, 8f * s))
+            using (var br = new SolidBrush(_t.Dark
+                ? Color.FromArgb(30, 255, 255, 255)
+                : Color.FromArgb(190, 255, 255, 255)))
+                g.FillPath(br, p);
+            Dw.Text(g, cur, fSmall, _t.Title,
+                new RectangleF(nr.Left + 8f * s, nr.Top, nr.Width - 24f * s, nr.Height),
+                StringAlignment.Near, StringAlignment.Center);
+            Dw.Text(g, "▾", fSmall, _t.Sub,
+                new RectangleF(nr.Right - 18f * s, nr.Top, 14f * s, nr.Height),
+                StringAlignment.Center, StringAlignment.Center);
+            _hits.Add(new Hit
+            {
+                R = nr,
+                A = delegate
+                {
+                    var list = new List<string>();
+                    list.Add(null);
+                    foreach (var n in _nics) list.Add(n);
+                    int ci = 0;
+                    for (int i = 0; i < list.Count; i++)
+                        if ((_cfg.Nic ?? null) == list[i]) { ci = i; break; }
+                    ci = (ci + 1) % list.Count;
+                    _cfg.Nic = list[ci];
+                    _dirty = true; Render();
+                }
+            });
+
+            Dw.Text(g, "透明度  " + _cfg.Opacity + "%", fSub, _t.Sub,
+                new RectangleF(x + 11f * s, y + 48f * s, w - 22f * s, 14f * s),
+                StringAlignment.Near, StringAlignment.Center);
+
+            var trackR = new RectangleF(x + 11f * s, y + 64f * s, w - 22f * s, 4f * s);
+            using (var br = new SolidBrush(Color.FromArgb(90, 140, 165, 205)))
+            using (var p = Dw.Squircle(trackR, 2f * s))
+                g.FillPath(br, p);
+
+            float frac = (_cfg.Opacity - 35) / 65f;
+            if (frac < 0) frac = 0;
+            if (frac > 1) frac = 1;
+            var fillR = new RectangleF(trackR.Left, trackR.Top, trackR.Width * frac, trackR.Height);
+            using (var lg = new LinearGradientBrush(
+                new PointF(fillR.Left, fillR.Top), new PointF(fillR.Right, fillR.Bottom),
+                _t.Accent0, _t.Accent1))
+            using (var p = Dw.Squircle(fillR, 2f * s))
+                g.FillPath(lg, p);
+
+            var knob = new RectangleF(trackR.Left + trackR.Width * frac - 6.5f * s,
+                trackR.Top - 4.5f * s, 13f * s, 13f * s);
+            using (var br = new SolidBrush(Color.White))
+                g.FillEllipse(br, knob);
+
+            _hits.Add(new Hit
+            {
+                R = new RectangleF(trackR.Left, trackR.Top - 8f * s, trackR.Width, 18f * s),
+                A = delegate
+                {
+                    _cfg.Opacity += 10;
+                    if (_cfg.Opacity > 100) _cfg.Opacity = 35;
+                    _dirty = true; Render();
+                }
+            });
+            y += h3 + 7f * s;
+
+            // ---- 分组4：显示项目（2×2）----
+            float h4 = 56f * s;
+            Sec(g, x, y, w, h4);
+            Dw.Text(g, "显示项目", fSub, _t.Sub,
+                new RectangleF(x + 11f * s, y + 4f * s, w - 22f * s, 14f * s),
+                StringAlignment.Near, StringAlignment.Center);
+
+            string[] labels = { "CPU", "内存", "流量", "电量" };
+            Func<bool>[] getters =
+            {
+                delegate { return _cfg.ShowCpu; },
+                delegate { return _cfg.ShowMem; },
+                delegate { return _cfg.ShowNet; },
+                delegate { return _cfg.ShowBattery; }
+            };
+            float cw = (w - 22f * s) / 2f;
+            for (int i = 0; i < 4; i++)
+            {
+                float cx0 = x + 11f * s + (i % 2) * cw;
+                float cy0 = y + 21f * s + (i / 2) * 17f * s;
+                int k = i;
+                Toggle(g, cx0, cy0, getters[i](), delegate
+                {
+                    switch (k)
+                    {
+                        case 0: _cfg.ShowCpu = !_cfg.ShowCpu; break;
+                        case 1: _cfg.ShowMem = !_cfg.ShowMem; break;
+                        case 2: _cfg.ShowNet = !_cfg.ShowNet; break;
+                        case 3: _cfg.ShowBattery = !_cfg.ShowBattery; break;
+                    }
+                    _dirty = true; Render();
+                });
+                Dw.Text(g, labels[i], fSmall, _t.Title,
+                    new RectangleF(cx0 + 43f * s, cy0, cw - 43f * s, 21f * s),
+                    StringAlignment.Near, StringAlignment.Center);
+            }
+            y += h4 + 9f * s;
+
+            // ---- 完成按钮 ----
+            var br2 = new RectangleF(x, y, w, 32f * s);
+            using (var lg = new LinearGradientBrush(
+                new PointF(br2.Left, br2.Top), new PointF(br2.Right, br2.Bottom),
+                _t.Accent0, _t.Accent1))
+            using (var p = Dw.Squircle(br2, 16f * s))
+                g.FillPath(lg, p);
+            Dw.Text(g, "完成", Fonts.Get(13f * s, true), Color.White, br2,
+                StringAlignment.Center, StringAlignment.Center);
+            _hits.Add(new Hit { R = br2, A = delegate { Close(); } });
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            for (int i = _hits.Count - 1; i >= 0; i--)
+            {
+                if (_hits[i].R.Contains(e.X, e.Y)) { _hits[i].A(); return; }
+            }
+        }
+    }
+}
