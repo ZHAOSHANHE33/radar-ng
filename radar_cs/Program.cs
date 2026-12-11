@@ -160,7 +160,7 @@ namespace Radar
                 _icon = BuildIcon();
                 _tray = new NotifyIcon();
                 _tray.Icon = _icon;
-                _tray.Text = "系统雷达 v2";
+                _tray.Text = "雷达";
                 _tray.Visible = true;
 
                 var menu = new ContextMenuStrip();
