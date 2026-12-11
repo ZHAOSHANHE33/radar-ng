@@ -13,8 +13,8 @@
     <DebugSymbols>false</DebugSymbols>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Product>系统雷达 v2</Product>
-    <AssemblyTitle>系统雷达 v2</AssemblyTitle>
+    <Product>雷达</Product>
+    <AssemblyTitle>雷达</AssemblyTitle>
     <FileVersion>2.0.0.0</FileVersion>
     <AssemblyVersion>2.0.0.0</AssemblyVersion>
     <Company>Radar NG</Company>
