@@ -3,8 +3,6 @@
 > 仿软媒雷达的横向紧凑条：**CPU / 内存 / 上下行网速 / 罗技鼠标电量**，点 CPU 数值降载、点内存数值释放。
 > 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 387 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
 
-**下载**：[最新 Release](https://github.com/ZHAOSHANHE33/radar-ng/releases/latest) — 单文件 exe，双击即用（附件名 `Radar-vX.Y.Z.exe`，可自行改名为 `雷达.exe`）。
-
 本文件面向**接手的开发者或 AI**：包含架构、坐标系、UI 规格、配置项、HID++ 协议细节、以及一堆"改了会踩坑"的不变量。**动手改代码前请先读第 7 节的不变量清单。**
 
 ---
@@ -65,6 +63,18 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 `_push.py` 是现成的推送器（走 Contents API，逐个文件 PUT 后 dispatch），`_watch.py` 是老版本的轮询+下载脚本。下载 artifact 时**遇到 302 到 objects.githubusercontent.com 必须去掉 Authorization 头**，否则 401（已踩过）。
 
 > 2026-12-11 曾出现全部 `startup_failure`（连最小 workflow 也失败），是 GitHub 侧临时故障，重试即恢复；遇到同类现象先怀疑平台，不要改代码。
+
+### 打 tag 自动发版
+
+workflow 增加 `push: tags: ['v*']`，tag 构建会在编译后自动建 Release 并挂上 exe（`softprops/action-gh-release`，需要 `permissions: contents: write`）：
+
+```
+git tag v2.1.0 && git push origin v2.1.0      # 或走 API 创建 refs/tags/v2.1.0
+```
+
+- 版本号由 `Resolve version` 步骤从 tag 名解析（`v2.1.0` → `Version=2.1.0`、`FileVersion=2.1.0.0`），通过 `-p:` 传给 msbuild，**不用改 csproj**。分支构建回落成 csproj 里的基线版本。
+- Release 正文 = 固定功能/使用模板 + `git log <上一个 tag>..HEAD` 生成的更新列表（`fetch-depth: 0` 才能拿到 tag 历史）。
+- 坑：GitHub 对 **tag push 不评估 `paths` 过滤**，所以 `paths` 和 `tags` 可以同时写，不会互相挡住；但只写 `paths` 时 tag 不会触发。
 
 ### 部署
 
@@ -128,13 +138,33 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 
 | 操作 | 行为 |
 |---|---|
-| 左键点 CPU 槽 | `TriggerCpu()`：把占用最高、非关键的前 6 个进程降到 `BelowNormal`，数值临时显示 `-N%`，2.2 s 后恢复实时值 |
-| 左键点内存槽 | `TriggerMem()`：对所有进程 `EmptyWorkingSet`（白名单跳过系统关键进程），显示 `+NM` |
+| 左键点 CPU 槽 | `TriggerCpu()`：把占用最高、非关键的前 6 个进程降到 `BelowNormal`，结果用气泡报出（先「正在降载中」，再「已降载 N 个进程 / 预计 CPU 占用 -X%」） |
+| 左键点内存槽 | `TriggerMem()`：对所有进程 `EmptyWorkingSet`（白名单跳过系统关键进程），气泡报「释放 192.3 MB / 清理 N 个进程的工作集」 |
 | 双击 | 同 `TriggerCpu()` |
 | 右键 | 打开设置面板（`OnDeactivate` 自动关闭，但改配置期间 `_busy=true` 时不关） |
 | 滚轮 | 透明度 35↔100，步进 4，立即落盘 |
 | 左键拖动 | 位移 > 2px 才判定为拖拽；松手`SavePos()` + `TryDock()` |
 | 面板底部「关闭」 | `Application.Exit()`，程序整体退出（自启项保留，下次开机照常起来） |
+
+### 点击反馈气泡（`ToastForm`）
+
+点击 CPU / 内存后的详细结果不再挤在条内（原来的 `-18%`、`+192M` 角标已删除），改为软媒雷达那种「气球提示」：
+
+| 项 | 规格（96 DPI 基准） |
+|---|---|
+| 外形 | 白色圆角矩形，圆角 9，1px 描边 `#DCE4F0`（深色主题改半透明白），下方 7px 三角 |
+| 尺寸 | 高 48（两行文字）+ 三角 7；宽 = max(两行文字宽) + 28，最小 88 |
+| 字号 | 主行 12.5 粗、副行 9.5，均居中 |
+| 三角指向 | `_ptrX` = 被点槽位中心（`_hitCpu` / `_hitMem` 的 x 中心），水平不足时夹到离边 13px 以内 |
+| 位置 | 默认条上方 8px；上方放不下（`top < screen.Top + gap`）自动翻到条下方，三角朝上 |
+| 动效 | 90ms 淡入（alpha 150→255）→ 停留 1700ms → 240ms 淡出 → `Hide()` |
+| 焦点 | `WS_EX_NOACTIVATE` + `ShowWithoutActivation = true`，弹出**不抢焦点**，不进任务栏 / Alt+Tab |
+
+实现要点：
+
+- 复用单个实例（`BarForm._toast`）。连点第二次进来 `_phase` 直接设 1（停留态），不会重新从半透明淡入，避免闪一下。
+- 文案诚实性：CPU 降优先级**不会**让占用凭空减少，所以副行必须写「预计」；没有可操作对象时不硬凑成功文案，改为「暂无可降载的进程」/「暂无可释放的内存」。
+- 内存数字来自 `Ops.ReleaseMemory` 前后两次系统总占用差（≥512 KB 才报「释放 x.x MB」，否则视为无可释放）。
 
 ### 没有托盘图标（照软媒雷达的做法）
 
@@ -167,6 +197,9 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 11. **`ShowInTaskbar` 只能在 `CreateParams` 里成对处理**：`WS_EX_TOOLWINDOW` 和 `WS_EX_APPWINDOW` 必须二选一，同时带上会被 TOOLWINDOW 吃掉（窗口就永远不进任务栏）。
 12. **改配置会短暂抢焦点**：`Reload()` 里切任务栏样式会重建窗口，`SettingsForm` 必须靠 `_busy` 挡住 `OnDeactivate → Close()`，否则点一下开关面板就没了。
 
+13. **气泡必须是独立窗口且不抢焦点**：`ToastForm` 继承 `LayeredForm`、加 `WS_EX_NOACTIVATE` + `ShowWithoutActivation`。若改成在 `BarForm` 里画，气泡会超出条子的画布被裁掉；若忘了 `NOACTIVATE`，点击后焦点会从当前窗口被抢走（打字时尤其明显）。
+14. **气泡文案的每个汉字都必须在字体子集里**：`assets/OPPOSans-Subset.ttf` 只有 518 个字形，缺字会 fallback 到微软雅黑（字形不一致）。加文案前用 `fontTools` 查 `getBestCmap()`，已知缺：`较`、`档`、`没`、`缩`、`−`(U+2212)、`…`(U+2026)；要么换词，要么重新跑子集化。
+15. **圆角用哪个函数**：胶囊（开关、按钮）用 `Dw.Pill()`，普通圆角矩形（气泡）用 `Dw.RoundRect()`，`Dw.Squircle()` 是超椭圆（曲线偏方，已被用户否过一次）。
 ---
 
 ## 8. 配置项（`%APPDATA%\RadarNG\config.ini`）
