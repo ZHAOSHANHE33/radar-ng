@@ -234,15 +234,6 @@ namespace Radar
                 if (++_outTicks >= 3) SetDockOpen(false);
             }
             else _outTicks = 0;
-            try
-            {
-                System.IO.File.AppendAllText(
-                    System.IO.Path.Combine(System.IO.Path.GetTempPath(), "radar_hover.log"),
-                    DateTime.Now.ToString("HH:mm:ss.fff") + " docked=" + _docked
-                    + " left=" + _dockLeftD + " collapsed=" + _collapsed
-                    + " cp=" + cp.X + "," + cp.Y + " wh=" + Width + "x" + Height + Environment.NewLine);
-            }
-            catch { }
         }
 
         void ApplySize()
@@ -269,7 +260,7 @@ namespace Radar
             _slotMem = Math.Max(Dw.Measure(g, "内存", fTag).Width + dotSpan, valMax) + 1f * s;
 
             float netMax = 0f;
-            string[] samples = { "↓ 888.8 M/s", "↓ 88.88 M/s", "↓ 888.8 K/s" };
+            string[] samples = { "↓ 88.88 M/s", "↓ 8.88 M/s", "↓ 888 K/s" };
             foreach (string t in samples)
                 netMax = Math.Max(netMax, Dw.Measure(g, t, fNet).Width);
             _slotNet = netMax + 1f * s;
