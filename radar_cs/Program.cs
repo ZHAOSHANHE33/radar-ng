@@ -22,6 +22,7 @@ namespace Radar
         public bool ShowMem = true;
         public bool ShowNet = true;
         public bool ShowBattery = true;
+        public bool AutoStart = true;
         public string Nic = null;
         public int RefreshMs = 1000;
         public int X = -1;
@@ -63,6 +64,7 @@ namespace Radar
                         case "show_mem": c.ShowMem = B(v, c.ShowMem); break;
                         case "show_net": c.ShowNet = B(v, c.ShowNet); break;
                         case "show_battery": c.ShowBattery = B(v, c.ShowBattery); break;
+                        case "auto_start": c.AutoStart = B(v, c.AutoStart); break;
                         case "nic": c.Nic = string.IsNullOrEmpty(v) ? null : v; break;
                         case "refresh_ms": c.RefreshMs = I(v, c.RefreshMs); break;
                         case "x": c.X = I(v, c.X); break;
@@ -91,6 +93,7 @@ namespace Radar
                 lines.Add("show_mem=" + ShowMem);
                 lines.Add("show_net=" + ShowNet);
                 lines.Add("show_battery=" + ShowBattery);
+                lines.Add("auto_start=" + AutoStart);
                 lines.Add("nic=" + (Nic ?? ""));
                 lines.Add("refresh_ms=" + RefreshMs);
                 lines.Add("x=" + X);
@@ -148,6 +151,10 @@ namespace Radar
 
                 Fonts.Load();
 
+                // 开机自启对齐（路径被移动过时自动修正）
+                var cfg0 = AppCfg.Load();
+                AutoStart.Sync(cfg0.AutoStart);
+
                 var form = new BarForm();
 
                 _icon = BuildIcon();
@@ -177,6 +184,16 @@ namespace Radar
                     dlg.ShowAt(p);
                 });
                 menu.Items.Add(new ToolStripSeparator());
+                var mAuto = new ToolStripMenuItem("开机启动");
+                mAuto.CheckOnClick = true;
+                mAuto.Checked = form.Cfg.AutoStart;
+                mAuto.Click += delegate
+                {
+                    form.Cfg.AutoStart = mAuto.Checked;
+                    AutoStart.Apply(mAuto.Checked);
+                    form.Cfg.Save();
+                };
+                menu.Items.Add(mAuto);
                 menu.Items.Add("退出", null, delegate
                 {
                     _tray.Visible = false;
