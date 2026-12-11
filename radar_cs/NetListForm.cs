@@ -142,7 +142,7 @@ namespace Radar
                 try
                 {
                     _client = new NamedPipeClientStream(".", pipe, PipeDirection.InOut);
-                    _client.Connect(15000);
+                    _client.Connect(60000);   // UAC 弹窗可能要等一会儿
                     var br = new StreamReader(_client, Encoding.UTF8);
                     string line;
                     while ((line = br.ReadLine()) != null)
