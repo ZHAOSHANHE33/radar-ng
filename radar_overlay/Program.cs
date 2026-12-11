@@ -35,6 +35,8 @@ namespace BatteryOverlay
         public static extern IntPtr FindWindow(string cls, string title);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst,
@@ -101,7 +103,8 @@ namespace BatteryOverlay
                 const int WS_EX_TRANSPARENT = 0x20;
                 const int WS_EX_TOOLWINDOW = 0x80;
                 const int WS_EX_NOACTIVATE = 0x08000000;
-                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                const int WS_EX_TOPMOST = 0x8;
+                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
                 return cp;
             }
         }
@@ -157,9 +160,12 @@ namespace BatteryOverlay
             if (h < 20 || h > 400 || w < 20) return; // 收成细条/异常则不画
 
             int cell = h;
-            int gap = Math.Max(1, (int)Math.Round(h * 0.02));
-            int x = r.Right + gap;
+            // 紧贴软媒窗口右边缘，y 完全一致；不再留 gap，也不在绘制里留 pad。
+            int x = r.Right;
             int y = r.Top;
+
+            // 强制保持最顶层：软媒雷达自身置顶，重绘/焦点切换后 WinForms 的 TopMost 可能掉层。
+            Win32.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
 
             int pct; bool charging; BatState state;
             lock (_lock) { pct = _shownPct ?? -1; charging = _charging; state = _state; }
@@ -243,9 +249,10 @@ namespace BatteryOverlay
                 else
                     fill = Color.FromArgb(255, 57, 179, 214);
 
-                int pad = Math.Max(1, (int)Math.Round(c * 0.03));
+                // 与原版格子同尺寸同边界：铺满整格，不内缩。
+                int pad = 0;
                 float radius = c * 0.14f;
-                var rect = new RectangleF(pad, pad, c - pad * 2 - 1, c - pad * 2 - 1);
+                var rect = new RectangleF(0, 0, c - 1, c - 1);
                 using (var path = RoundRect(rect, radius))
                 using (var br = new SolidBrush(fill))
                     g.FillPath(br, path);
