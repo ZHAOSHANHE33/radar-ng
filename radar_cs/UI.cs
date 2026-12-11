@@ -97,10 +97,15 @@ namespace Radar
     // ==================== 悬浮条 ====================
     internal class BarForm : LayeredForm
     {
-        // 96 DPI 基准尺寸
-        const float CARD_W = 245f, CARD_H = 42f;
-        const float PAD_L = 9f, PAD_R = 5f;
+        // 96 DPI 基准尺寸（宽度由内容动态计算）
+        const float CARD_H = 42f;
+        const float PAD_L = 9f, PAD_R = 7f;
+        const float SEG_GAP = 7f;              // 竖线两侧留白
+        const float RING_D = 34f;              // 电量环直径
         const float SHADOW_L = 7f, SHADOW_T = 6f, SHADOW_R = 7f, SHADOW_B = 9f;
+
+        float _cardW = 200f;                   // 实际卡片宽度（设备像素）
+        float _slotCpu, _slotMem, _slotNet;    // 各区块固定槽宽（设备像素）
 
         public AppCfg Cfg;
         public Theme T;
@@ -145,8 +150,48 @@ namespace Radar
 
         void ApplySize()
         {
-            EnsureSize(CARD_W, CARD_H, SHADOW_L + SHADOW_R, SHADOW_T + SHADOW_B);
+            using (var bmp = new Bitmap(8, 8))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                MeasureSlots(g, S);
+            }
+            NewCanvas((int)Math.Round(_cardW + (SHADOW_L + SHADOW_R) * S),
+                      (int)Math.Round((CARD_H + SHADOW_T + SHADOW_B) * S));
             GlobalAlpha = (byte)Math.Max(60, Math.Min(255, Cfg.Opacity * 255 / 100));
+        }
+
+        static float SepW(float s) { return (SEG_GAP * 2f + 1f) * s; }
+
+        /// <summary>按当前显示的区块计算固定槽宽与总宽，避免数值位数变化导致布局抖动。</summary>
+        void MeasureSlots(Graphics g, float s)
+        {
+            var fTag = Fonts.Get(10.5f * s);
+            var fVal = Fonts.Get(19f * s, true);
+            var fNet = Fonts.Get(10.5f * s);
+
+            float dotSpan = 10f * s;                                   // 圆点 + 间隙
+            float valMax = Dw.Measure(g, "100%", fVal).Width;
+
+            _slotCpu = Math.Max(Dw.Measure(g, "CPU", fTag).Width + dotSpan, valMax) + 1f * s;
+            _slotMem = Math.Max(Dw.Measure(g, "内存", fTag).Width + dotSpan, valMax) + 1f * s;
+
+            float netMax = 0f;
+            string[] samples = { "↓ 888.8 M/s", "↓ 88.88 M/s", "↓ 888.8 K/s" };
+            foreach (string t in samples)
+                netMax = Math.Max(netMax, Dw.Measure(g, t, fNet).Width);
+            _slotNet = netMax + 1f * s;
+
+            float sep = SepW(s);
+            float w = PAD_L * s;
+            bool any = false;
+            if (Cfg.ShowCpu) { w += _slotCpu; any = true; }
+            if (Cfg.ShowMem) { if (any) w += sep; w += _slotMem; any = true; }
+            if (Cfg.ShowNet) { if (any) w += sep; w += _slotNet; any = true; }
+            if (Cfg.ShowBattery) { if (any) w += sep; w += RING_D * s; any = true; }
+            if (!any) w += 40f * s;
+            w += PAD_R * s;
+            _cardW = (float)Math.Round(w);
         }
 
         public void Reload()
@@ -208,7 +253,9 @@ namespace Radar
         void DrawAll(Graphics g)
         {
             float s = S;
-            var card = new RectangleF(SHADOW_L * s, SHADOW_T * s, CARD_W * s, CARD_H * s);
+            MeasureSlots(g, s);
+
+            var card = new RectangleF(SHADOW_L * s, SHADOW_T * s, _cardW, CARD_H * s);
             float radius = 15f * s;
 
             Dw.SoftShadow(g, card, radius, 5, 2.4f * s, Color.FromArgb(90, 45, 85, 145));
@@ -216,96 +263,64 @@ namespace Radar
 
             float cy = card.Top + card.Height / 2f;
             float x = card.Left + PAD_L * s;
+            float sep = SepW(s);
+            bool any = false;
 
-            bool anyBefore = false;
+            var fTag = Fonts.Get(10.5f * s);
+            var fVal = Fonts.Get(19f * s, true);
 
             // --- CPU ---
             if (Cfg.ShowCpu)
             {
-                var fTag = Fonts.Get(10.5f * s);
-                var fVal = Fonts.Get(19f * s, true);
-                string tag = "CPU";
                 string val = _cpuOv ?? (((int)Math.Round(_cpu)) + "%");
-
-                float tw = Dw.Measure(g, tag, fTag).Width;
-                float vw = Dw.Measure(g, val, fVal).Width;
-                float w = Math.Max(tw + 11f * s, vw) + 1f;
-
-                DrawMetric(g, x, cy, tag, val, T.Cpu0, T.Cpu1, T.Accent0, w, fTag, fVal);
-                _hitCpu = new RectangleF(x, card.Top, w, card.Height);
+                DrawMetric(g, x, cy, "CPU", val, T.Cpu0, T.Cpu1, T.Accent0, _slotCpu, fTag, fVal);
+                _hitCpu = new RectangleF(x, card.Top, _slotCpu, card.Height);
                 _hitCpuOn = true;
-                x += w + 8f * s;
-                anyBefore = true;
+                x += _slotCpu; any = true;
             }
             else _hitCpuOn = false;
-
-            if (anyBefore && (Cfg.ShowMem || Cfg.ShowNet || Cfg.ShowBattery))
-            {
-                DrawVLine(g, x, cy, s); x += 8f * s;
-                anyBefore = false;
-            }
 
             // --- 内存 ---
             if (Cfg.ShowMem)
             {
-                var fTag = Fonts.Get(10.5f * s);
-                var fVal = Fonts.Get(19f * s, true);
-                string tag = "内存";
+                if (any) { DrawVLine(g, x + SEG_GAP * s, cy, s); x += sep; }
                 string val = _memOv ?? (((int)Math.Round(_mem)) + "%");
-
-                float tw = Dw.Measure(g, tag, fTag).Width;
-                float vw = Dw.Measure(g, val, fVal).Width;
-                float w = Math.Max(tw + 11f * s, vw) + 1f;
-
-                DrawMetric(g, x, cy, tag, val, T.Mem0, T.Mem1, T.Mem0, w, fTag, fVal);
-                _hitMem = new RectangleF(x, card.Top, w, card.Height);
+                DrawMetric(g, x, cy, "内存", val, T.Mem0, T.Mem1, T.Mem0, _slotMem, fTag, fVal);
+                _hitMem = new RectangleF(x, card.Top, _slotMem, card.Height);
                 _hitMemOn = true;
-                x += w + 8f * s;
-                anyBefore = true;
+                x += _slotMem; any = true;
             }
             else _hitMemOn = false;
-
-            if (anyBefore && (Cfg.ShowNet || Cfg.ShowBattery))
-            {
-                DrawVLine(g, x, cy, s); x += 8f * s;
-                anyBefore = false;
-            }
 
             // --- 流量 ---
             if (Cfg.ShowNet)
             {
+                if (any) { DrawVLine(g, x + SEG_GAP * s, cy, s); x += sep; }
                 var f = Fonts.Get(10.5f * s);
                 string upS = "↑ " + NetStat.Fmt(_net.UpBytes);
                 string dnS = "↓ " + NetStat.Fmt(_net.DownBytes);
-                float w = Math.Max(Dw.Measure(g, upS, f).Width, Dw.Measure(g, dnS, f).Width) + 1f;
                 float lh = 14.5f * s;
                 float top = cy - lh;
 
-                Dw.Text(g, upS, f, T.Sub, new RectangleF(x, top, w + 6, lh),
+                Dw.Text(g, upS, f, T.Sub, new RectangleF(x, top, _slotNet, lh),
                     StringAlignment.Near, StringAlignment.Center);
-                Dw.Text(g, dnS, f, T.Title, new RectangleF(x, top + lh, w + 6, lh),
+                Dw.Text(g, dnS, f, T.Title, new RectangleF(x, top + lh, _slotNet, lh),
                     StringAlignment.Near, StringAlignment.Center);
 
-                x += w + 8f * s;
-                anyBefore = true;
-            }
-
-            if (anyBefore && Cfg.ShowBattery)
-            {
-                DrawVLine(g, x, cy, s); x += 8f * s;
+                x += _slotNet; any = true;
             }
 
             // --- 电量环 ---
             if (Cfg.ShowBattery)
             {
-                float d = 34f * s;
+                if (any) { DrawVLine(g, x + SEG_GAP * s, cy, s); x += sep; }
+                float d = RING_D * s;
                 var ring = new RectangleF(x, cy - d / 2f, d, d);
                 DrawRing(g, ring, s);
-                x += d;
             }
-
         }
 
+        /// <summary>绘制一栏指标：圆点 + 标签为整体居中，数值在槽内居中。</summary>
         void DrawMetric(Graphics g, float x, float cy, string tag, string val,
             Color c0, Color c1, Color valColor, float w, Font fTag, Font fVal)
         {
@@ -315,20 +330,27 @@ namespace Radar
             float totalH = lh + vh;
             float top = cy - totalH / 2f + 0.5f;
 
-            // 圆点
+            // 圆点 + 标签整体居中
             float d = 6f * s;
-            var dotR = new RectangleF(x, top + (lh - d) / 2f, d, d);
+            float gap = 4f * s;
+            float tagW = Dw.Measure(g, tag, fTag).Width;
+            float groupW = d + gap + tagW;
+            float gx = x + (w - groupW) / 2f;
+            if (gx < x) gx = x;
+
+            var dotR = new RectangleF(gx, top + (lh - d) / 2f, d, d);
             using (var lg = new LinearGradientBrush(
                 new PointF(dotR.Left, dotR.Top), new PointF(dotR.Right, dotR.Bottom), c0, c1))
                 g.FillEllipse(lg, dotR);
 
-            // 标签
-            Dw.Text(g, tag, fTag, T.Sub, new RectangleF(x + d + 4f * s, top, w, lh),
+            Dw.Text(g, tag, fTag, T.Sub, new RectangleF(gx + d + gap, top, tagW + 6f * s, lh),
                 StringAlignment.Near, StringAlignment.Center);
 
-            // 数值
-            Dw.Text(g, val, fVal, valColor, new RectangleF(x - 0.5f * s, top + lh - 3f * s, w + 4, vh),
-                StringAlignment.Near, StringAlignment.Center);
+            // 数值居中（超宽时缩字号，避免溢出槽位）
+            float vw = Dw.Measure(g, val, fVal).Width;
+            Font use = vw > w ? Fonts.Get(15f * s, true) : fVal;
+            Dw.Text(g, val, use, valColor, new RectangleF(x, top + lh - 3f * s, w, vh),
+                StringAlignment.Center, StringAlignment.Center);
         }
 
         void DrawVLine(Graphics g, float x, float cy, float s)
