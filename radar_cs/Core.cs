@@ -230,6 +230,18 @@ namespace Radar
             return path;
         }
 
+        /// <summary>真正的胶囊路径（两端为半圆，不是超椭圆）。</summary>
+        public static GraphicsPath Pill(RectangleF r)
+        {
+            var path = new GraphicsPath();
+            float d = Math.Min(r.Height, r.Width);
+            if (d <= 0.5f) { path.AddRectangle(r); return path; }
+            path.AddArc(r.Left, r.Top, d, d, 90f, 180f);
+            path.AddArc(r.Right - d, r.Top, d, d, 270f, 180f);
+            path.CloseFigure();
+            return path;
+        }
+
         /// <summary>柔和外扩阴影（多层低透明度堆叠）。</summary>
         public static void SoftShadow(Graphics g, RectangleF r, float radius, int layers, float dy, Color c)
         {
