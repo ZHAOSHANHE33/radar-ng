@@ -1,0 +1,245 @@
+// 软媒系统雷达 · 罗技电量挂件
+// 不动原版 exe 一个字节：按窗口类名找到软媒雷达，创建一个置顶/透明/鼠标穿透的分层窗口，
+// 实时跟随并在其右侧画一个与原版 CPU/内存 同风格的圆角电量格。
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace BatteryOverlay
+{
+    internal static class Win32
+    {
+        [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+        [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int CX, CY; public SIZE(int w, int h) { CX = w; CY = h; } }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst,
+            ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey,
+            ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    }
+
+    internal class OverlayForm : Form
+    {
+        const string TARGET_CLASS = "pcmaster_sysradar_flowwindow";
+
+        readonly BatteryMonitor _mon = new BatteryMonitor();
+        readonly object _lock = new object();
+        int? _shownPct;
+        bool _charging;
+        BatState _state;
+
+        System.Windows.Forms.Timer _follow;
+        IntPtr _target = IntPtr.Zero;
+        IntPtr _screenDc, _memDc;
+
+        public OverlayForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.Black;
+            TransparencyKey = Color.Black;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.None;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                const int WS_EX_LAYERED = 0x80000;
+                const int WS_EX_TRANSPARENT = 0x20;
+                const int WS_EX_TOOLWINDOW = 0x80;
+                const int WS_EX_NOACTIVATE = 0x08000000;
+                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            _screenDc = Win32.GetDC(IntPtr.Zero);
+            _memDc = Win32.CreateCompatibleDC(_screenDc);
+
+            var t = new Thread(() =>
+            {
+                while (true)
+                {
+                    bool present = false;
+                    BatteryInfo bi = null;
+                    try { bi = Logi.Read(out present); } catch { }
+                    lock (_lock)
+                    {
+                        _mon.Update(bi, present);
+                        _shownPct = _mon.Percent;
+                        _charging = _mon.Charging;
+                        _state = _mon.State;
+                    }
+                    Thread.Sleep(_mon.NextDelay);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+
+            _follow = new System.Windows.Forms.Timer();
+            _follow.Interval = 150;
+            _follow.Tick += FollowTick;
+            _follow.Start();
+        }
+
+        void FollowTick(object sender, EventArgs e)
+        {
+            if (_target == IntPtr.Zero || !Win32.IsWindowVisible(_target))
+                _target = Win32.FindWindow(TARGET_CLASS, null);
+            if (_target == IntPtr.Zero) return;
+
+            Win32.RECT r;
+            if (!Win32.GetWindowRect(_target, out r)) return;
+            int h = r.Bottom - r.Top;
+            int w = r.Right - r.Left;
+            if (h < 20 || h > 400 || w < 20) return; // 收成细条/异常则不画
+
+            int cell = h;                                   // 每格近似正方形
+            int gap = Math.Max(1, (int)Math.Round(h * 0.02));
+            int x = r.Right + gap;
+            int y = r.Top;
+
+            int pct; bool charging; BatState state;
+            lock (_lock) { pct = _shownPct ?? -1; charging = _charging; state = _state; }
+
+            using (var bmp = new Bitmap(cell, cell, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                DrawCell(bmp, cell, pct, charging, state);
+                PushLayered(bmp, x, y, cell, cell);
+            }
+        }
+
+        void PushLayered(Bitmap bmp, int x, int y, int w, int h)
+        {
+            IntPtr hbmp = bmp.GetHbitmap(Color.Transparent);
+            IntPtr old = Win32.SelectObject(_memDc, hbmp);
+            try
+            {
+                var pptDst = new Win32.POINT(x, y);
+                var psize = new Win32.SIZE(w, h);
+                var pptSrc = new Win32.POINT(0, 0);
+                var blend = new Win32.BLENDFUNCTION
+                {
+                    BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1
+                };
+                Win32.UpdateLayeredWindow(Handle, _screenDc, ref pptDst, ref psize,
+                    _memDc, ref pptSrc, 0, ref blend, 2); // ULW_ALPHA
+            }
+            finally
+            {
+                Win32.SelectObject(_memDc, old);
+                Win32.DeleteObject(hbmp);
+            }
+        }
+
+        void DrawCell(Bitmap bmp, int c, int pct, bool charging, BatState state)
+        {
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                // 配色对齐软媒原版：正常青 #39B3D6、充电绿 #79BB27、低电橙/红
+                Color fill;
+                if (state == BatState.NoReceiver || state == BatState.Off || state == BatState.Sleeping)
+                    fill = Color.FromArgb(200, 150, 158, 168);
+                else if (charging)
+                    fill = Color.FromArgb(255, 121, 187, 39);
+                else if (pct >= 0 && pct <= 10)
+                    fill = Color.FromArgb(255, 224, 68, 58);
+                else if (pct >= 0 && pct <= 20)
+                    fill = Color.FromArgb(255, 245, 166, 35);
+                else
+                    fill = Color.FromArgb(255, 57, 179, 214);
+
+                int pad = Math.Max(1, (int)Math.Round(c * 0.03));
+                float radius = c * 0.14f;
+                var rect = new RectangleF(pad, pad, c - pad * 2 - 1, c - pad * 2 - 1);
+                using (var path = RoundRect(rect, radius))
+                using (var br = new SolidBrush(fill))
+                    g.FillPath(br, path);
+
+                string label = "电量";
+                string val = pct < 0 ? "--" : pct + "%";
+                using (var fLabel = new Font("Microsoft YaHei", c * 0.28f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var fVal = new Font("Microsoft YaHei", c * 0.29f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var wbr = new SolidBrush(Color.White))
+                {
+                    var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                    g.DrawString(label, fLabel, wbr, new RectangleF(rect.X, rect.Y, rect.Width, rect.Height * 0.46f), sf);
+                    g.DrawString(val, fVal, wbr, new RectangleF(rect.X, rect.Y + rect.Height * 0.48f, rect.Width, rect.Height * 0.50f), sf);
+                }
+
+                if (charging && pct < 99)
+                {
+                    float s = c * 0.15f;
+                    float cx = rect.Right - s * 0.9f, cy = rect.Top + s * 0.9f;
+                    PointF[] bolt = {
+                        new PointF(cx, cy - s), new PointF(cx - s*0.55f, cy + s*0.1f),
+                        new PointF(cx - s*0.05f, cy + s*0.1f), new PointF(cx - s*0.35f, cy + s),
+                        new PointF(cx + s*0.6f, cy - s*0.15f), new PointF(cx + s*0.05f, cy - s*0.15f)
+                    };
+                    using (var br = new SolidBrush(Color.FromArgb(255, 255, 236, 120)))
+                        g.FillPolygon(br, bolt);
+                }
+            }
+        }
+
+        static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            var p = new GraphicsPath();
+            float d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (_follow != null) { _follow.Stop(); _follow.Dispose(); }
+            if (_memDc != IntPtr.Zero) Win32.DeleteDC(_memDc);
+            if (_screenDc != IntPtr.Zero) Win32.ReleaseDC(IntPtr.Zero, _screenDc);
+            base.Dispose(disposing);
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            try { Win32.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { } // PerMonitorV2
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new OverlayForm());
+        }
+    }
+}
