@@ -657,10 +657,19 @@ namespace Radar
 
         public static BatteryInfo Read()
         {
+            bool present;
+            return Read(out present);
+        }
+
+        /// <summary>读一次电量。logiPresent 表示是否枚举到罗技 HID 接口（接收器/直连设备）。</summary>
+        public static BatteryInfo Read(out bool logiPresent)
+        {
+            logiPresent = false;
             List<string> paths;
             try { paths = FindLogiPaths(); }
             catch { return null; }
             if (paths.Count == 0) return null;
+            logiPresent = true;
 
             foreach (var path in paths)
             {
@@ -681,6 +690,134 @@ namespace Radar
                 finally { Nat.CloseHandle(h); }
             }
             return null;
+        }
+    }
+
+    // ============================== 电量状态机 ==============================
+    internal enum BatState { NoReceiver, Online, Charging, Sleeping, Off }
+
+    /// <summary>
+    /// 参照 logi-batter-display / GearPower 的做法：区分「在线 / 充电 / 休眠 / 关闭 / 无接收器」，
+    /// 休眠时保留最后一次读数，充电时估算每小时充多少，并按状态给下次轮询间隔。
+    /// </summary>
+    internal class BatteryMonitor
+    {
+        public BatState State = BatState.NoReceiver;
+        public int? Percent;            // 用于显示（休眠/关闭时是最后已知值）
+        public int? LastPercent;
+        public bool Charging;
+        public string Name;
+        public string Source;
+        public double? RatePerHour;     // 充电速率（%/小时）
+        public DateTime? LastOkAt;
+
+        /// <summary>无响应超过这个时长算「已关闭/超出范围」，否则算「休眠」。</summary>
+        public TimeSpan OffAfter = TimeSpan.FromMinutes(5);
+
+        public TimeSpan ChargingInterval = TimeSpan.FromSeconds(10);
+        public TimeSpan OnlineInterval = TimeSpan.FromSeconds(60);
+        public TimeSpan RetryInterval = TimeSpan.FromSeconds(30);
+
+        DateTime _firstFail = DateTime.MinValue;
+        int? _sPct;
+        DateTime _sAt;
+
+        /// <summary>在线时是否用最后一次读数继续显示（休眠/关闭都保留）。</summary>
+        public bool HasValue { get { return LastPercent != null; } }
+
+        public TimeSpan NextDelay
+        {
+            get
+            {
+                if (State == BatState.Charging) return ChargingInterval;
+                if (State == BatState.Online) return OnlineInterval;
+                return RetryInterval;
+            }
+        }
+
+        public void Update(BatteryInfo bi, bool logiPresent)
+        {
+            var now = DateTime.Now;
+
+            if (bi != null && bi.Percent != null)
+            {
+                bool wasCharging = Charging;
+                Charging = bi.Charging;
+                LastPercent = bi.Percent;
+                Percent = bi.Percent;
+                if (!string.IsNullOrEmpty(bi.Name)) Name = bi.Name;
+                Source = bi.Source;
+                LastOkAt = now;
+                _firstFail = DateTime.MinValue;
+                State = bi.Charging ? BatState.Charging : BatState.Online;
+
+                UpdateRate(bi.Percent.Value, now);
+                if (!bi.Charging || wasCharging != bi.Charging) _sPct = null;
+                return;
+            }
+
+            // 没读到
+            Charging = false;
+            RatePerHour = null;
+            _sPct = null;
+
+            if (!logiPresent)
+            {
+                State = BatState.NoReceiver;
+                _firstFail = DateTime.MinValue;
+                return;
+            }
+
+            if (_firstFail == DateTime.MinValue) _firstFail = now;
+            bool off = LastOkAt == null || (now - _firstFail) >= OffAfter;
+            State = off ? BatState.Off : BatState.Sleeping;
+            Percent = LastPercent;
+        }
+
+        void UpdateRate(int pct, DateTime now)
+        {
+            if (!Charging) { _sPct = null; return; }
+            if (_sPct == null || _sAt == DateTime.MinValue)
+            {
+                _sPct = pct;
+                _sAt = now;
+                return;
+            }
+            double hours = (now - _sAt).TotalHours;
+            if (hours < 0.02) return;                       // 少于 ~1 分钟不参与估算
+            double rate = (pct - _sPct.Value) / hours;
+            if (rate < 0 || rate > 400) { _sPct = pct; _sAt = now; return; }
+            RatePerHour = RatePerHour == null ? rate : RatePerHour.Value * 0.6 + rate * 0.4;
+            _sPct = pct;
+            _sAt = now;
+        }
+
+        /// <summary>悬浮提示文案。</summary>
+        public string Tip
+        {
+            get
+            {
+                string nm = Name ?? "鼠标";
+                switch (State)
+                {
+                    case BatState.Charging:
+                        string r = RatePerHour != null && RatePerHour.Value >= 1
+                            ? "，约 " + Math.Round(RatePerHour.Value) + "%/小时"
+                            : "";
+                        return nm + " " + Percent + "% 充电中" + r;
+                    case BatState.Online:
+                        string low = Percent != null && Percent.Value <= 20 ? "（低电量）" : "";
+                        return nm + " " + Percent + "%" + low;
+                    case BatState.Sleeping:
+                        string v1 = LastPercent != null ? "（最后 " + LastPercent + "%）" : "";
+                        return nm + " 休眠中" + v1 + "，动一下鼠标即可唤醒";
+                    case BatState.Off:
+                        string v2 = LastPercent != null ? "（最后 " + LastPercent + "%）" : "";
+                        return nm + " 已关闭或超出范围" + v2;
+                    default:
+                        return "未检测到罗技接收器（插上接收器并唤醒鼠标，或退出 G HUB 后再试）";
+                }
+            }
         }
     }
 
