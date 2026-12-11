@@ -605,7 +605,7 @@ namespace Radar
     // ==================== 设置面板 ====================
     internal class SettingsForm : LayeredForm
     {
-        const float CARD_W = 234f, CARD_H = 348f;
+        const float CARD_W = 234f, CARD_H = 369f;
 
         readonly AppCfg _cfg;
         readonly BarForm _owner;
@@ -733,7 +733,7 @@ namespace Radar
             var fSmall = Fonts.Get(11.5f * s);
 
             // ---- 分组1：开关 ----
-            float h1 = 54f * s;
+            float h1 = 75f * s;
             Sec(g, x, y, w, h1);
             float ry = y + 6f * s;
             Dw.Text(g, "始终置顶显示", fTitle, _t.Title,
@@ -750,6 +750,18 @@ namespace Radar
             Toggle(g, x + w - 11f * s - 38f * s, ry, _cfg.EdgeCollapse, delegate
             {
                 _cfg.EdgeCollapse = !_cfg.EdgeCollapse; _dirty = true; Render();
+            });
+            ry += 21f * s;
+            Dw.Text(g, "开机自动启动", fTitle, _t.Title,
+                new RectangleF(x + 11f * s, ry, w - 60f * s, 21f * s),
+                StringAlignment.Near, StringAlignment.Center);
+            Toggle(g, x + w - 11f * s - 38f * s, ry, _cfg.AutoStart, delegate
+            {
+                _cfg.AutoStart = !_cfg.AutoStart;
+                // 写注册表失败时回滚，开关保持关闭状态
+                if (AutoStart.Apply(_cfg.AutoStart)) _dirty = true;
+                else _cfg.AutoStart = !_cfg.AutoStart;
+                Render();
             });
             y += h1 + 7f * s;
 
