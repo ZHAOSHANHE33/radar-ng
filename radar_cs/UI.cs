@@ -234,6 +234,16 @@ namespace Radar
                 if (++_outTicks >= 3) SetDockOpen(false);
             }
             else _outTicks = 0;
+            try
+            {
+                System.IO.File.AppendAllText(
+                    System.IO.Path.Combine(System.IO.Path.GetTempPath(), "radar_hover.log"),
+                    DateTime.Now.ToString("HH:mm:ss.fff") + " docked=" + _docked
+                    + " left=" + _dockLeftD + " collapsed=" + _collapsed
+                    + " cp=" + cp.X + "," + cp.Y + " wh=" + Width + "x" + Height + "
+");
+            }
+            catch { }
         }
 
         void ApplySize()
