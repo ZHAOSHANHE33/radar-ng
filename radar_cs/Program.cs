@@ -120,8 +120,16 @@ namespace Radar
         static extern bool SetProcessDPIAware();
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            // 提权采集器角色：不参与单实例互斥，不开窗口
+            if (args.Length >= 3 && args[0] == "--netmon")
+            {
+                int parent;
+                if (int.TryParse(args[2], out parent)) NetMon.Run(args[1], parent);
+                return;
+            }
+
             bool created;
             using (var mutex = new Mutex(true, MutexName, out created))
             {
