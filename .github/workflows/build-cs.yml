@@ -6,22 +6,47 @@ on:
     paths:
       - 'radar_cs/**'
       - '.github/workflows/build-cs.yml'
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref }}"
+          if ($ref -like 'refs/tags/v*') { $v = $ref.Substring(11) } else { $v = '2.1.0' }
+          $parts = $v.Split('.')
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $fv = ($parts[0..3] -join '.')
+          "ver=$v" >> $env:GITHUB_OUTPUT
+          "fv=$fv" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$v fileversion=$fv"
+
       - name: Build
         working-directory: radar_cs
-        run: dotnet build Radar.csproj -c Release -p:DebugType=none -p:DebugSymbols=false
+        run: >
+          dotnet build Radar.csproj -c Release
+          -p:DebugType=none -p:DebugSymbols=false
+          -p:Version=${{ steps.ver.outputs.ver }}
+          -p:FileVersion=${{ steps.ver.outputs.fv }}
+          -p:AssemblyVersion=${{ steps.ver.outputs.fv }}
+          -p:InformationalVersion=${{ steps.ver.outputs.ver }}
 
       - name: Report size
         working-directory: radar_cs
@@ -39,3 +64,44 @@ jobs:
           name: Radar-CS
           path: radar_cs/bin/Release/net48/Radar.exe
           if-no-files-found: error
+
+      - name: Compose release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $prev = git describe --tags --abbrev=0 "HEAD^" 2>$null
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($prev)) {
+            $log = git log -n 12 --pretty="- %s"
+          } else {
+            $log = git log "$prev..HEAD" --pretty="- %s"
+          }
+          $log = ($log | Where-Object { $_ -and $_ -notmatch '^- (update|docs|chore):' }) -join "`n"
+          if ([string]::IsNullOrWhiteSpace($log)) { $log = "- 常规更新与修复" }
+
+          $head = @"
+          单文件绿色版，免安装、无需额外运行库（.NET Framework 4.8，Win10/11 系统自带）。
+
+          ## 功能
+          - **CPU / 内存**：点 CPU 段把高占用进程降一档优先级，点内存段清理各进程工作集；结果用气泡报出实际数字
+          - **流量**：下行 / 上行实时速率，自动挑物理网卡
+          - **罗技鼠标电量**：HID++ 2.0 直读环形显示，充电绿色加闪电，低电橙/红，休眠灰虚线，失联显示 --
+          - **贴边收起**：拖到屏幕左右边缘收成细条，鼠标靠近展开
+          - **开机自启**：设置面板开关，写 HKCU Run，不需要管理员权限
+
+          ## 使用
+          右键悬浮条打开设置面板，所有开关即时生效；面板底部「关闭」= 退出程序。没有托盘图标。
+          配置保存在 %APPDATA%\RadarNG\config.ini，首次运行自动生成。
+
+          ## 本次更新
+          "@
+          $body = $head + "`n" + $log
+          [System.IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\release_body.md", $body, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: 雷达 ${{ github.ref_name }}
+          body_path: release_body.md
+          files: radar_cs/bin/Release/net48/Radar.exe
+          fail_on_unmatched_files: true
