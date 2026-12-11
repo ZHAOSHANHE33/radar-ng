@@ -1,7 +1,7 @@
 # 雷达（Radar）— 桌面系统监控悬浮条
 
 > 仿软媒雷达的横向紧凑条：**CPU / 内存 / 上下行网速 / 罗技鼠标电量**，点 CPU 数值降载、点内存数值释放。
-> 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 386 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
+> 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 387 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
 
 本文件面向**接手的开发者或 AI**：包含架构、坐标系、UI 规格、配置项、HID++ 协议细节、以及一堆"改了会踩坑"的不变量。**动手改代码前请先读第 7 节的不变量清单。**
 
@@ -13,7 +13,7 @@
 |---|---|
 | 语言 / 框架 | C# / .NET Framework 4.8（`net48`），WinForms 仅为壳，界面全自绘 |
 | 代码量 | `Core.cs` 866 行 / `UI.cs` 963 行 / `Program.cs` 231 行 |
-| 产物 | `bin/Release/net48/Radar.exe`，约 386 KB（字体已内嵌，394,752 字节） |
+| 产物 | GitHub Actions artifact 里的 `Radar.exe`，约 387 KB（字体已内嵌，395,776 字节，随提交小幅浮动） |
 | 交付位置 | `C:\Users\18062\Desktop\radar\雷达.exe`（替换这个文件即为更新） |
 | 配置 | `%APPDATA%\RadarNG\config.ini`（首次运行自动生成） |
 | 单实例 | 互斥量 `RadarNG_SingleInstance_7A3F`，第二个实例直接退出 |
@@ -38,17 +38,19 @@
 
 ## 3. 构建 / 发布链路
 
-### 本地构建（推荐，最快）
+### 本地构建（可选）
 
-本目录下的 `.dotnet/` 是便携版 .NET SDK 8.0.428，**不要提交到仓库**：
+> 便携版 SDK（原来的 `.dotnet/`，714 MB）已删除省空间。要恢复本地编译，二选一：
+> - 装机：`winget install Microsoft.DotNet.SDK.8`，然后 `dotnet build Radar.csproj -c Release -p:DebugType=none -p:DebugSymbols=false`
+> - 便携：`curl -L https://dot.net/v1/dotnet-install.ps1 -o dotnet-install.ps1` 后 `./dotnet-install.ps1 -Channel 8.0 -InstallDir .dotnet`
 
 ```bash
 cd radar_cs
-./.dotnet/dotnet.exe build Radar.csproj -c Release -p:DebugType=none -p:DebugSymbols=false
+dotnet build Radar.csproj -c Release -p:DebugType=none -p:DebugSymbols=false
 # 产物: bin/Release/net48/Radar.exe
 ```
 
-注意：直接用系统 `MSBuild.exe` / `csc.exe` 可能被安全策略拦截，用上面的 `dotnet.exe` 即可。
+注意：直接用系统 `MSBuild.exe` / `csc.exe` 可能被安全策略拦截，用 `dotnet build` 即可。**没有 SDK 时直接走下面的 GitHub Actions。**
 
 ### GitHub Actions（用于"官方产物"）
 
@@ -153,7 +155,8 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 2. **槽宽固定**：`MeasureSlots()` 的样本字符串必须覆盖最大宽度，否则数值位数变化时整条会抖。
 3. **`CARD_H` 与内部布局手工联动**：改任何一组 `hN` 都要同步 `CARD_H`，然后用截图确认底部不空/不溢出。
 4. **`NewCanvas` 会改 `ClientSize`**：内容是动态宽度，`Cfg.ShowBattery=false` 时必须重新 `ApplySize()`，否则窗口比内容宽（历史 bug）。
-5. **DPI**：`SetProcessDpiAwareness(2)` 必须在建窗之前；所有坐标乘 `S`；`DeviceDpi` 在窗口创建后才有值。
+5. **DPI**：`app.manifest` 声明 `PerMonitorV2`，运行时再 `SetProcessDpiAwareness(2)` 兜底（必须在建窗之前）；所有坐标乘 `S = DeviceDpi / 96f`；`DeviceDpi` 在窗口创建后才有值。
+   **换屏/改缩放**由 `WM_DPICHANGED (0x02E0)` → `Relayout()` 处理：`ApplySize()` → 贴边态 `SetDockOpen()` → `Render()/Push()`；设置面板对应 `EnsureSize() + Render()`。漏了这段的话，把窗口拖到另一块不同缩放的屏上会按新 `S` 画、但画布还是旧尺寸，表现为内容被裁 / 留白。
 6. **透明窗口不要用 `BackColor`/`OnPaint`**：`OnPaint` 被禁用，一切走 `Canvas` + `Push()`。想局部刷新也只能整帧重绘。
 7. **字体**：`Fonts.Get(px)` 返回 `GraphicsUnit.Pixel` 字号；字体子集缺字会 fallback 到微软雅黑（字形不一致但不会乱码）。新增中文文案后需要重新跑子集化，否则可能缺字。
 8. **配置字段与 `AppCfg`**：加字段必须同时改 `Load()` 的 switch、`Save()` 的行数组，否则不落盘；字段名用下划线风格。
@@ -257,7 +260,8 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 - [x] 自适应轮询（10 s / 60 s / 30 s）+ 插拔 / 唤醒 / 手动 三类事件触发
 - [ ] 读失败但接口仍在时，把重试从 30 s 缩到 5 s（充电切直连场景）
 - [ ] 鼠标活动检测（`WH_MOUSE_LL` 太重，可考虑 `GetLastInputInfo` 粗判）
-- [ ] 多屏不同 DPI / 运行中改缩放未处理
+- [x] 多屏不同 DPI / 运行中改缩放（`WM_DPICHANGED` → `Relayout()`）
+- [ ] 4K@100% 缩放下条子偏小（按 96 DPI 基准等比，物理尺寸与 1080p 一致）；如需更大可加"缩放倍率"配置项
 - [ ] 设置面板无"关于/版本号"
 - [ ] `lock_pos` 配置项未实现
 
