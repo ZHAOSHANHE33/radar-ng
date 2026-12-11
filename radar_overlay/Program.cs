@@ -4,6 +4,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -39,6 +40,20 @@ namespace BatteryOverlay
     {
         const string TARGET_CLASS = "pcmaster_sysradar_flowwindow";
 
+        static void OverlayDiag(string s)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadarNG");
+                Directory.CreateDirectory(dir);
+                string f = Path.Combine(dir, "overlay.log");
+                var fi = new FileInfo(f);
+                if (fi.Exists && fi.Length > 60000) File.WriteAllText(f, "");
+                File.AppendAllText(f, DateTime.Now.ToString("HH:mm:ss") + " " + s + Environment.NewLine);
+            }
+            catch { }
+        }
+
         readonly BatteryMonitor _mon = new BatteryMonitor();
         readonly object _lock = new object();
         int? _shownPct;
@@ -48,14 +63,16 @@ namespace BatteryOverlay
         System.Windows.Forms.Timer _follow;
         IntPtr _target = IntPtr.Zero;
         IntPtr _screenDc, _memDc;
+        bool _lastFound = false;
+        int _tickCount;
 
         public OverlayForm()
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
-            BackColor = Color.Black;
-            TransparencyKey = Color.Black;
+            // 不用 TransparencyKey / BackColor：那会让 WinForms 走 colorkey 模式，
+            // 与 UpdateLayeredWindow 的 per-pixel alpha 冲突，导致图层不更新。
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
         }
@@ -74,6 +91,9 @@ namespace BatteryOverlay
             }
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+        protected override void OnPaint(PaintEventArgs e) { }
+
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
@@ -86,7 +106,7 @@ namespace BatteryOverlay
                 {
                     bool present = false;
                     BatteryInfo bi = null;
-                    try { bi = Logi.Read(out present); } catch { }
+                    try { bi = Logi.Read(out present); } catch (Exception ex) { OverlayDiag("读取异常: " + ex.Message); }
                     lock (_lock)
                     {
                         _mon.Update(bi, present);
@@ -94,6 +114,9 @@ namespace BatteryOverlay
                         _charging = _mon.Charging;
                         _state = _mon.State;
                     }
+                    OverlayDiag(bi == null
+                        ? "未读到 (present=" + present + ", state=" + _mon.State + ")"
+                        : "读到 " + _shownPct + "% " + bi.Source + " " + bi.Name + " state=" + _mon.State);
                     Thread.Sleep(_mon.NextDelay);
                 }
             });
@@ -110,13 +133,20 @@ namespace BatteryOverlay
         {
             if (_target == IntPtr.Zero || !Win32.IsWindowVisible(_target))
                 _target = Win32.FindWindow(TARGET_CLASS, null);
-            if (_target == IntPtr.Zero) return;
+            if (_target == IntPtr.Zero)
+            {
+                if (_lastFound) OverlayDiag("软媒窗口消失");
+                _lastFound = false;
+                return;
+            }
 
             Win32.RECT r;
             if (!Win32.GetWindowRect(_target, out r)) return;
             int h = r.Bottom - r.Top;
             int w = r.Right - r.Left;
             if (h < 20 || h > 400 || w < 20) return; // 收成细条/异常则不画
+            if (!_lastFound) OverlayDiag("找到软媒窗口 @ " + r.Left + "," + r.Top + " " + w + "x" + h);
+            _lastFound = true;
 
             int cell = h;                                   // 每格近似正方形
             int gap = Math.Max(1, (int)Math.Round(h * 0.02));
@@ -135,7 +165,8 @@ namespace BatteryOverlay
 
         void PushLayered(Bitmap bmp, int x, int y, int w, int h)
         {
-            IntPtr hbmp = bmp.GetHbitmap(Color.Transparent);
+            if (!IsHandleCreated) return;
+            IntPtr hbmp = bmp.GetHbitmap(Color.FromArgb(0));
             IntPtr old = Win32.SelectObject(_memDc, hbmp);
             try
             {
