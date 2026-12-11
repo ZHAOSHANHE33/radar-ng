@@ -18,6 +18,19 @@ namespace BatteryOverlay
         [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int CX, CY; public SIZE(int w, int h) { CX = w; CY = h; } }
         [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth, biHeight;
+            public ushort biPlanes, biBitCount;
+            public uint biCompression, biSizeImage;
+            public int biXPelsPerMeter, biYPelsPerMeter;
+            public uint biClrUsed, biClrImportant;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFO { public BITMAPINFOHEADER bmiHeader; }
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr FindWindow(string cls, string title);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
@@ -33,6 +46,9 @@ namespace BatteryOverlay
         [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
         [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
         [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
+        [DllImport("gdi32.dll", SetLastError = true)]
+        public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO bmi, uint usage,
+            out IntPtr ppvBits, IntPtr hSection, uint offset);
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     }
 
@@ -63,16 +79,15 @@ namespace BatteryOverlay
         System.Windows.Forms.Timer _follow;
         IntPtr _target = IntPtr.Zero;
         IntPtr _screenDc, _memDc;
-        bool _lastFound = false;
-        int _tickCount;
+        IntPtr _dib = IntPtr.Zero, _dibBits = IntPtr.Zero, _dibOld = IntPtr.Zero;
+        int _dibW = -1, _dibH = -1;
 
         public OverlayForm()
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
-            // 不用 TransparencyKey / BackColor：那会让 WinForms 走 colorkey 模式，
-            // 与 UpdateLayeredWindow 的 per-pixel alpha 冲突，导致图层不更新。
+            // 不用 TransparencyKey / BackColor：走 UpdateLayeredWindow 的 per-pixel alpha。
             TopMost = true;
             AutoScaleMode = AutoScaleMode.None;
         }
@@ -133,22 +148,15 @@ namespace BatteryOverlay
         {
             if (_target == IntPtr.Zero || !Win32.IsWindowVisible(_target))
                 _target = Win32.FindWindow(TARGET_CLASS, null);
-            if (_target == IntPtr.Zero)
-            {
-                if (_lastFound) OverlayDiag("软媒窗口消失");
-                _lastFound = false;
-                return;
-            }
+            if (_target == IntPtr.Zero) return;
 
             Win32.RECT r;
             if (!Win32.GetWindowRect(_target, out r)) return;
             int h = r.Bottom - r.Top;
             int w = r.Right - r.Left;
             if (h < 20 || h > 400 || w < 20) return; // 收成细条/异常则不画
-            if (!_lastFound) OverlayDiag("找到软媒窗口 @ " + r.Left + "," + r.Top + " " + w + "x" + h);
-            _lastFound = true;
 
-            int cell = h;                                   // 每格近似正方形
+            int cell = h;
             int gap = Math.Max(1, (int)Math.Round(h * 0.02));
             int x = r.Right + gap;
             int y = r.Top;
@@ -156,35 +164,63 @@ namespace BatteryOverlay
             int pct; bool charging; BatState state;
             lock (_lock) { pct = _shownPct ?? -1; charging = _charging; state = _state; }
 
+            if (_dibW != cell || _dibH != cell) AllocDib(cell);
             using (var bmp = new Bitmap(cell, cell, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             {
                 DrawCell(bmp, cell, pct, charging, state);
-                PushLayered(bmp, x, y, cell, cell);
+                BlitToDib(bmp, cell);
             }
+            PushLayered(x, y, cell, cell);
         }
 
-        void PushLayered(Bitmap bmp, int x, int y, int w, int h)
+        void AllocDib(int c)
         {
-            if (!IsHandleCreated) return;
-            IntPtr hbmp = bmp.GetHbitmap(Color.FromArgb(0));
-            IntPtr old = Win32.SelectObject(_memDc, hbmp);
+            if (_dib != IntPtr.Zero) { Win32.SelectObject(_memDc, _dibOld); Win32.DeleteObject(_dib); }
+            var bi = new Win32.BITMAPINFO();
+            bi.bmiHeader.biSize = 40;
+            bi.bmiHeader.biWidth = c;
+            bi.bmiHeader.biHeight = -c;              // top-down，和 GDI+ Bitmap 行序一致
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = 0;          // BI_RGB
+            bi.bmiHeader.biSizeImage = (uint)(c * 4 * c);
+            _dib = Win32.CreateDIBSection(_screenDc, ref bi, 0, out _dibBits, IntPtr.Zero, 0);
+            _dibOld = Win32.SelectObject(_memDc, _dib);
+            _dibW = c; _dibH = c;
+            OverlayDiag("分配 DIB " + c + "x" + c + " ptr=" + (_dibBits != IntPtr.Zero));
+        }
+
+        void BlitToDib(Bitmap bmp, int c)
+        {
+            if (_dibBits == IntPtr.Zero) return;
+            var data = bmp.LockBits(new Rectangle(0, 0, c, c), System.Drawing.Imaging.ImageLockMode.ReadOnly,
+                System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             try
             {
-                var pptDst = new Win32.POINT(x, y);
-                var psize = new Win32.SIZE(w, h);
-                var pptSrc = new Win32.POINT(0, 0);
-                var blend = new Win32.BLENDFUNCTION
+                int stride = c * 4;
+                var row = new byte[stride];
+                for (int y = 0; y < c; y++)
                 {
-                    BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1
-                };
-                Win32.UpdateLayeredWindow(Handle, _screenDc, ref pptDst, ref psize,
-                    _memDc, ref pptSrc, 0, ref blend, 2); // ULW_ALPHA
+                    Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), row, 0, stride);
+                    Marshal.Copy(row, 0, new IntPtr(_dibBits.ToInt64() + (long)y * stride), stride);
+                }
             }
-            finally
+            finally { bmp.UnlockBits(data); }
+        }
+
+        void PushLayered(int x, int y, int w, int h)
+        {
+            if (!IsHandleCreated || _dib == IntPtr.Zero) return;
+            var pptDst = new Win32.POINT(x, y);
+            var psize = new Win32.SIZE(w, h);
+            var pptSrc = new Win32.POINT(0, 0);
+            var blend = new Win32.BLENDFUNCTION
             {
-                Win32.SelectObject(_memDc, old);
-                Win32.DeleteObject(hbmp);
-            }
+                BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1
+            };
+            bool ok = Win32.UpdateLayeredWindow(Handle, _screenDc, ref pptDst, ref psize,
+                _memDc, ref pptSrc, 0, ref blend, 2); // ULW_ALPHA
+            if (!ok) OverlayDiag("UpdateLayeredWindow 失败 err=" + Marshal.GetLastWin32Error());
         }
 
         void DrawCell(Bitmap bmp, int c, int pct, bool charging, BatState state)
@@ -195,10 +231,9 @@ namespace BatteryOverlay
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
 
-                // 配色对齐软媒原版：正常青 #39B3D6、充电绿 #79BB27、低电橙/红
                 Color fill;
                 if (state == BatState.NoReceiver || state == BatState.Off || state == BatState.Sleeping)
-                    fill = Color.FromArgb(200, 150, 158, 168);
+                    fill = Color.FromArgb(255, 150, 158, 168);
                 else if (charging)
                     fill = Color.FromArgb(255, 121, 187, 39);
                 else if (pct >= 0 && pct <= 10)
@@ -256,6 +291,7 @@ namespace BatteryOverlay
         protected override void Dispose(bool disposing)
         {
             if (_follow != null) { _follow.Stop(); _follow.Dispose(); }
+            if (_dib != IntPtr.Zero) { Win32.SelectObject(_memDc, _dibOld); Win32.DeleteObject(_dib); }
             if (_memDc != IntPtr.Zero) Win32.DeleteDC(_memDc);
             if (_screenDc != IntPtr.Zero) Win32.ReleaseDC(IntPtr.Zero, _screenDc);
             base.Dispose(disposing);
