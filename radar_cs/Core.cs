@@ -597,11 +597,15 @@ namespace Radar
         const ushort F_BATTERY_VOLTAGE = 0x1001;
         const ushort F_UNIFIED_BATTERY = 0x1004;
 
+        // Solaar 官方 13 点单节锂电曲线（estimate_battery_level_percentage）。
+        // 3500mV=0%、4186mV=100%；3811mV=50%、3579mV=2%。
+        // 旧的自拟曲线在低压段偏乐观，且与 G HUB 差距大。
         static readonly int[][] Curve =
         {
-            new[] { 3300, 0 }, new[] { 3400, 2 }, new[] { 3500, 6 }, new[] { 3600, 13 },
-            new[] { 3700, 25 }, new[] { 3773, 39 }, new[] { 3850, 52 }, new[] { 3900, 62 },
-            new[] { 3956, 75 }, new[] { 4000, 82 }, new[] { 4100, 93 }, new[] { 4200, 100 },
+            new[] { 3500, 0 }, new[] { 3579, 2 }, new[] { 3646, 5 }, new[] { 3671, 10 },
+            new[] { 3717, 20 }, new[] { 3751, 30 }, new[] { 3778, 40 }, new[] { 3811, 50 },
+            new[] { 3859, 60 }, new[] { 3922, 70 }, new[] { 3989, 80 }, new[] { 4067, 90 },
+            new[] { 4186, 100 },
         };
 
         static int VoltageToPercent(int mv)
@@ -837,16 +841,23 @@ namespace Radar
                 {
                     int mv = (r[4] << 8) | r[5];
                     int flags = r[6];
+                    Diag("  0x1001 原始 mv=" + mv + " flags=0x" + flags.ToString("X2"));
                     if (mv > 2500 && mv < 5000)
                     {
+                        int pct = VoltageToPercent(mv);
+                        bool extPower = (flags & 0x80) != 0;
+                        int chgStatus = flags & 0x07;
+                        bool critical = (flags & 0x20) != 0;   // 固件致命低电标记
+                        // G HUB 在 critical 时会直接显示极低电量（如 2%），即使电压曲线算出更高
+                        if (critical && pct > 5) pct = 2;
                         return new BatteryInfo
                         {
-                            Percent = VoltageToPercent(mv),
+                            Percent = pct,
                             Voltage = mv,
-                            // bit7 = 外接电源，低 2 位 = 00 表示正在充电
-                            Charging = (flags & 0x80) != 0 && (flags & 0x03) == 0,
+                            // bit7=外接电源；低3位 0=充电中 1=满 2=未充电
+                            Charging = extPower && chgStatus == 0,
                             Name = DeviceName(h, devIdx),
-                            Source = "0x1001估算"
+                            Source = critical ? "0x1001严重低电" : "0x1001估算"
                         };
                     }
                 }
