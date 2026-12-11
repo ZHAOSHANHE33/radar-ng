@@ -151,7 +151,7 @@ namespace Radar
 
         public void Reload()
         {
-            Cfg = Cfg.Load();
+            Cfg = global::Radar.AppCfg.Load();
             T = Theme.Get(Cfg.Theme);
             TopMost = Cfg.AlwaysOnTop;
             _timer.Interval = Math.Max(400, Cfg.RefreshMs);
