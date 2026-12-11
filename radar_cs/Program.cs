@@ -172,8 +172,11 @@ namespace Radar
                 {
                     ThreadPool.QueueUserWorkItem(delegate
                     {
-                        var bi = Logi.Read();
-                        try { form.BeginInvoke(new Action(delegate { form.UpdateBattery(bi); })); }
+                        bool present = false;
+                        BatteryInfo bi = null;
+                        try { bi = Logi.Read(out present); } catch { }
+                        try { form.BatMon.Update(bi, present); form.BatWake.Set(); } catch { }
+                        try { form.BeginInvoke(new Action(delegate { form.RefreshBatteryUi(); })); }
                         catch { }
                     });
                 });
@@ -202,27 +205,40 @@ namespace Radar
                 _tray.ContextMenuStrip = menu;
                 _tray.DoubleClick += delegate { form.Show(); form.Activate(); };
 
-                // 电量后台线程（8 秒一轮，自动热插拔）
+                // 电量后台线程：状态机驱动，按状态决定下次间隔（充电 10s / 在线 60s / 失联 30s）
+                // 插拔接收器（WM_DEVICECHANGE）、系统唤醒、手动“立即读电量”都会立刻打断等待
                 var th = new Thread(delegate ()
                 {
                     bool first = true;
                     while (true)
                     {
                         BatteryInfo bi = null;
-                        try { bi = Logi.Read(); }
+                        bool present = false;
+                        try { bi = Logi.Read(out present); }
                         catch { }
-                        try
-                        {
-                            form.BeginInvoke(new Action(delegate { form.UpdateBattery(bi); }));
-                        }
+                        try { form.BatMon.Update(bi, present); } catch { }
+                        try { form.BeginInvoke(new Action(delegate { form.RefreshBatteryUi(); })); }
                         catch { }
-                        Thread.Sleep(first ? 1200 : 8000);
-                        first = false;
+                        TimeSpan delay = form.BatMon.NextDelay;
+                        if (first) { delay = TimeSpan.FromMilliseconds(500); first = false; }
+                        try { form.BatWake.Wait(delay); }
+                        catch { Thread.Sleep(delay); }
+                        form.BatWake.Reset();
                     }
                 });
                 th.IsBackground = true;
                 th.Name = "radar-battery";
                 th.Start();
+
+                // 系统唤醒后立刻读一次（休眠期间设备状态多半已变）
+                try
+                {
+                    Microsoft.Win32.SystemEvents.PowerModeChanged += delegate (object s2, Microsoft.Win32.PowerModeChangedEventArgs e2)
+                    {
+                        if (e2.Mode == Microsoft.Win32.PowerModes.Resume) form.BatWake.Set();
+                    };
+                }
+                catch { }
 
                 Application.Run(form);
             }
