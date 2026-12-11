@@ -1,7 +1,7 @@
 # 雷达（Radar）— 桌面系统监控悬浮条
 
 > 仿软媒雷达的横向紧凑条：**CPU / 内存 / 上下行网速 / 罗技鼠标电量**，点 CPU 数值降载、点内存数值释放。
-> 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 391 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
+> 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 386 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
 
 本文件面向**接手的开发者或 AI**：包含架构、坐标系、UI 规格、配置项、HID++ 协议细节、以及一堆"改了会踩坑"的不变量。**动手改代码前请先读第 7 节的不变量清单。**
 
@@ -13,7 +13,7 @@
 |---|---|
 | 语言 / 框架 | C# / .NET Framework 4.8（`net48`），WinForms 仅为壳，界面全自绘 |
 | 代码量 | `Core.cs` 866 行 / `UI.cs` 963 行 / `Program.cs` 231 行 |
-| 产物 | `bin/Release/net48/Radar.exe`，约 391 KB（字体已内嵌） |
+| 产物 | `bin/Release/net48/Radar.exe`，约 386 KB（字体已内嵌，394,752 字节） |
 | 交付位置 | `C:\Users\18062\Desktop\radar\雷达.exe`（替换这个文件即为更新） |
 | 配置 | `%APPDATA%\RadarNG\config.ini`（首次运行自动生成） |
 | 单实例 | 互斥量 `RadarNG_SingleInstance_7A3F`，第二个实例直接退出 |
@@ -258,6 +258,8 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 $env:SHOT_NAME = "SHOT_XXX.png"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\shot_settings.ps1
 ```
+
+另有 `shot_bar.ps1`：只截悬浮条，配合环境变量 `SIM_EXE`（要截的 exe）、`FAKE_MODE`（charging / low / sleep / off / none，需配合一份注入了假读数的模拟构建）、`OUT_PNG` 使用；五种电量状态的验收图就是这样出的。
 
 `shot_settings.ps1` 用 `EnumWindows` 按 PID 找窗口 + `CopyFromScreen` 截图（分层窗口截图必须走屏幕拷贝，`PrintWindow` 抓不到 `UpdateLayeredWindow` 的内容）。`test_*.ps1` 是历史调试脚本（点击命中、hover 展开等），可参考但别依赖。
 
