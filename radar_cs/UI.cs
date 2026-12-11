@@ -97,6 +97,178 @@ namespace Radar
         }
     }
 
+    // ==================== 点击反馈气泡 ====================
+    /// <summary>
+    /// 白色圆角气泡 + 朝下（或朝上）小三角，尖角对准被点的槽位。
+    /// 独立分层窗口 + WS_EX_NOACTIVATE：弹出不抢焦点，不进任务栏/Alt+Tab。
+    /// 复用同一个实例，连点只换文案与位置，动画重新计时。
+    /// </summary>
+    internal class ToastForm : LayeredForm
+    {
+        const int IN_MS = 90, HOLD_MS = 1700, OUT_MS = 240;
+
+        string _l1 = "", _l2 = "";
+        float _ptrX, _bodyH, _ptrH, _s = 1f;
+        bool _ptrUp;                 // true = 气泡在条下方，三角朝上
+        Theme _t;
+        int _phase;                  // 0 淡入 / 1 停留 / 2 淡出 / 3 已隐藏
+        DateTime _t0;
+        readonly Timer _anim = new Timer();
+
+        public ToastForm()
+        {
+            TopMost = true;
+            _anim.Interval = 16;
+            _anim.Tick += delegate { AnimTick(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000;      // WS_EX_NOACTIVATE
+                return cp;
+            }
+        }
+
+        /// <summary>
+        /// anchorX：三角尖的屏幕 x；barTop/barBottom：悬浮条卡片的屏幕上下边（不含阴影外的区域）。
+        /// </summary>
+        public void Popup(string l1, string l2, Theme t, float s, int anchorX,
+                          int barTop, int barBottom, Rectangle scr)
+        {
+            _s = s; _t = t; _l1 = l1; _l2 = l2;
+            _bodyH = 48f * s;
+            _ptrH = 7f * s;
+
+            SizeF m1, m2;
+            using (var bmp = new Bitmap(4, 4))
+            using (var gg = Graphics.FromImage(bmp))
+            {
+                gg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                m1 = Dw.Measure(gg, l1, Fonts.Get(12.5f * s, true));
+                m2 = Dw.Measure(gg, l2, Fonts.Get(9.5f * s));
+            }
+            float cw = Math.Max(m1.Width, m2.Width) + 28f * s;
+            if (cw < 88f * s) cw = 88f * s;
+
+            int w = (int)Math.Ceiling(cw);
+            int h = (int)Math.Ceiling(_bodyH + _ptrH);
+
+            bool first = !Visible || _phase >= 3;
+            int gap = (int)Math.Round(6f * s);
+
+            int top = barTop - gap - h;
+            _ptrUp = false;
+            if (top < scr.Top + gap) { top = barBottom + gap; _ptrUp = true; }
+
+            int left = anchorX - w / 2;
+            int minL = scr.Left + gap, maxL = scr.Right - gap - w;
+            if (left < minL) left = minL;
+            if (left > maxL) left = maxL;
+
+            _ptrX = anchorX - left;
+            float lim = 13f * s;
+            if (_ptrX < lim) _ptrX = lim;
+            if (_ptrX > w - lim) _ptrX = w - lim;
+
+            NewCanvas(w, h);
+            Location = new Point(left, top);
+            Render();
+
+            _phase = first ? 0 : 1;
+            _t0 = DateTime.Now;
+            GlobalAlpha = first ? (byte)150 : (byte)255;
+            Push();
+            if (!Visible) Show();
+            _anim.Stop();
+            _anim.Start();
+        }
+
+        void AnimTick()
+        {
+            double ms = (DateTime.Now - _t0).TotalMilliseconds;
+            if (_phase == 0)
+            {
+                double k = Math.Min(1.0, ms / IN_MS);
+                GlobalAlpha = (byte)(150 + 105 * k);
+                Push();
+                if (k >= 1.0) { _phase = 1; _t0 = DateTime.Now; GlobalAlpha = 255; }
+            }
+            else if (_phase == 1)
+            {
+                if (ms >= HOLD_MS) { _phase = 2; _t0 = DateTime.Now; }
+            }
+            else if (_phase == 2)
+            {
+                double k = Math.Min(1.0, ms / OUT_MS);
+                GlobalAlpha = (byte)(255 * (1.0 - k));
+                Push();
+                if (k >= 1.0)
+                {
+                    _phase = 3;
+                    _anim.Stop();
+                    Hide();
+                    GlobalAlpha = 255;
+                }
+            }
+        }
+
+        void Render()
+        {
+            if (Canvas == null) return;
+            float s = _s;
+            using (var g = Graphics.FromImage(Canvas))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.Clear(Color.Transparent);
+
+                var body = _ptrUp
+                    ? new RectangleF(0, _ptrH, Canvas.Width, _bodyH)
+                    : new RectangleF(0, 0, Canvas.Width, _bodyH);
+
+                Color fill = _t.Dark ? Color.FromArgb(253, 37, 44, 56) : Color.FromArgb(253, 255, 255, 255);
+                Color line = _t.Dark ? Color.FromArgb(110, 255, 255, 255) : Color.FromArgb(255, 220, 228, 240);
+
+                using (var p = Dw.RoundRect(body, 9f * s))
+                using (var br = new SolidBrush(fill))
+                    g.FillPath(br, p);
+                using (var p = Dw.RoundRect(body, 9f * s))
+                using (var pen = new Pen(line, 1f))
+                    g.DrawPath(pen, p);
+
+                float baseY = _ptrUp ? body.Top + 0.5f : body.Bottom - 0.5f;
+                float tipY = _ptrUp ? body.Top - _ptrH : body.Bottom + _ptrH;
+                var tri = new PointF[]
+                {
+                    new PointF(_ptrX - 6.5f * s, baseY),
+                    new PointF(_ptrX + 6.5f * s, baseY),
+                    new PointF(_ptrX, tipY),
+                };
+                using (var br = new SolidBrush(fill))
+                    g.FillPolygon(br, tri);
+                using (var pen = new Pen(line, 1f))
+                {
+                    g.DrawLine(pen, tri[0], tri[2]);
+                    g.DrawLine(pen, tri[2], tri[1]);
+                }
+
+                var f1 = Fonts.Get(12.5f * s, true);
+                var f2 = Fonts.Get(9.5f * s);
+                Dw.Text(g, _l1, f1, _t.Title,
+                    new RectangleF(body.Left, body.Top + 6f * s, body.Width, 18f * s),
+                    StringAlignment.Center, StringAlignment.Center);
+                Dw.Text(g, _l2, f2, _t.Sub,
+                    new RectangleF(body.Left, body.Top + 24f * s, body.Width, 13f * s),
+                    StringAlignment.Center, StringAlignment.Center);
+            }
+        }
+    }
+
     // ==================== 悬浮条 ====================
     internal class BarForm : LayeredForm
     {
@@ -129,8 +301,7 @@ namespace Radar
         Point _drag;
         bool _dragging;
 
-        string _cpuOv, _memOv;
-        DateTime _ovUntil = DateTime.MinValue;
+        ToastForm _toast;                      // 点击反馈气泡（复用同一个窗口，不抢焦点）
 
         // 可点击区域
         RectangleF _hitCpu, _hitMem;
@@ -159,7 +330,6 @@ namespace Radar
             _timer.Tick += delegate
             {
                 Sample();
-                if (DateTime.Now > _ovUntil) { _cpuOv = null; _memOv = null; }
                 Render();
             };
             _timer.Start();
@@ -319,27 +489,58 @@ namespace Radar
             _net.Sample();
         }
 
+        /// <summary>点 CPU 段：把高占用进程降一档优先级，结果用气泡报出来。</summary>
         public void TriggerCpu()
         {
+            if (_collapsed) return;
+            ShowToast(true, "正在降载中", "正在采样高占用进程");
+
             int freed;
             List<string> det;
             int n = Ops.LowerCpu(out freed, out det);
-            _cpuOv = "-" + Math.Max(1, freed) + "%";
-            _ovUntil = DateTime.Now.AddSeconds(2.2);
             _tip.SetToolTip(this, "已降低 " + n + " 个高占用进程优先级（约 " + freed + "%）");
             Sample();
             Render();
+
+            if (n == 0) ShowToast(true, "暂无可降载的进程", "当前占用都不高");
+            else if (freed >= 1) ShowToast(true, "已降载 " + n + " 个进程", "预计 CPU 占用 -" + freed + "%");
+            else ShowToast(true, "已降载 " + n + " 个进程", "优先级已设为低");
         }
 
+        /// <summary>点内存段：清理各进程工作集，气泡显示真实释放量。</summary>
         public void TriggerMem()
         {
+            if (_collapsed) return;
+            ShowToast(false, "正在释放内存", "正在清理进程工作集");
+
             long freed;
             int n = Ops.ReleaseMemory(out freed);
-            _memOv = "+" + (freed / 1048576) + "M";
-            _ovUntil = DateTime.Now.AddSeconds(2.2);
             _tip.SetToolTip(this, "已清理 " + n + " 个进程工作集，释放约 " + (freed / 1048576) + " MB");
             Sample();
             Render();
+
+            double mb = freed / 1048576.0;
+            string amt = mb >= 1024.0
+                ? (mb / 1024.0).ToString("0.0") + " GB"
+                : mb.ToString("0.0") + " MB";
+
+            if (freed >= 512 * 1024) ShowToast(false, "释放 " + amt, "清理 " + n + " 个进程的工作集");
+            else ShowToast(false, "暂无可释放的内存", "已清理 " + n + " 个进程");
+        }
+
+        /// <summary>弹气泡：三角尖对准被点槽位中心，条上方放不下就翻到下方。</summary>
+        void ShowToast(bool cpuSide, string l1, string l2)
+        {
+            var hit = cpuSide ? _hitCpu : _hitMem;
+            if (hit.Width <= 1f || !IsHandleCreated) return;
+
+            if (_toast == null || _toast.IsDisposed) _toast = new ToastForm();
+
+            var scr = Screen.FromControl(this).Bounds;
+            int ax = Left + (int)Math.Round(hit.X + hit.Width / 2f);
+            int cardTop = Top + (int)Math.Round(hit.Top);
+            int cardBottom = Top + (int)Math.Round(hit.Bottom);
+            _toast.Popup(l1, l2, T, S, ax, cardTop, cardBottom, scr);
         }
 
         // ---------------- 绘制 ----------------
@@ -393,7 +594,7 @@ namespace Radar
             // --- CPU ---
             if (Cfg.ShowCpu)
             {
-                string val = _cpuOv ?? (((int)Math.Round(_cpu)) + "%");
+                string val = ((int)Math.Round(_cpu)) + "%";
                 DrawMetric(g, x, cy, "CPU", val, T.Cpu0, T.Cpu1, T.Title, _slotCpu, fTag, fVal);
                 _hitCpu = new RectangleF(x, card.Top, _slotCpu, card.Height);
                 _hitCpuOn = true;
@@ -405,7 +606,7 @@ namespace Radar
             if (Cfg.ShowMem)
             {
                 if (any) { DrawVLine(g, x + SEG_GAP * s, cy, s); x += sep; }
-                string val = _memOv ?? (((int)Math.Round(_mem)) + "%");
+                string val = ((int)Math.Round(_mem)) + "%";
                 DrawMetric(g, x, cy, "内存", val, T.Mem0, T.Mem1, T.Title, _slotMem, fTag, fVal);
                 _hitMem = new RectangleF(x, card.Top, _slotMem, card.Height);
                 _hitMemOn = true;
