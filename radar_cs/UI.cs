@@ -112,7 +112,13 @@ namespace Radar
         readonly NetStat _net = new NetStat();
         readonly Timer _timer = new Timer();
         readonly ToolTip _tip = new ToolTip();
-        BatteryInfo _bat;
+
+        // 电量状态机（在线 / 充电 / 休眠 / 关闭 / 无接收器）
+        readonly BatteryMonitor _batMon = new BatteryMonitor();
+        public BatteryMonitor BatMon { get { return _batMon; } }
+        /// <summary>插拔接收器 / 系统唤醒时置位，让电量线程立刻读一次。</summary>
+        public readonly System.Threading.ManualResetEventSlim BatWake =
+            new System.Threading.ManualResetEventSlim(false);
 
         float _cpu, _mem;
         double _memUsed, _memTotal;
@@ -458,11 +464,32 @@ namespace Radar
                 g.DrawLine(pen, x, cy - 12f * s, x, cy + 12f * s);
         }
 
+        /// <summary>闪电图标（矢量多边形，避免依赖 emoji 字体）。</summary>
+        void DrawBolt(Graphics g, float cx, float cy, float h, Color c)
+        {
+            float u = h / 11f;
+            var pts = new[]
+            {
+                new PointF(cx + 1.6f * u, cy - 5.5f * u),
+                new PointF(cx - 2.2f * u, cy + 0.7f * u),
+                new PointF(cx + 0.5f * u, cy + 0.7f * u),
+                new PointF(cx - 1.2f * u, cy + 5.5f * u),
+                new PointF(cx + 2.9f * u, cy - 1.1f * u),
+                new PointF(cx + 0.2f * u, cy - 1.1f * u),
+            };
+            using (var br = new SolidBrush(c))
+                g.FillPolygon(br, pts);
+        }
+
         void DrawRing(Graphics g, RectangleF r, float s)
         {
             float w = 2.5f * s;
             var arcR = new RectangleF(r.Left + w / 2, r.Top + w / 2, r.Width - w, r.Height - w);
 
+            var st = _batMon.State;
+            int? pct = _batMon.Percent;
+
+            // 底环
             using (var pen = new Pen(T.Dark ? Color.FromArgb(90, 110, 130, 160) : Color.FromArgb(255, 216, 226, 239), w))
             {
                 pen.StartCap = LineCap.Round;
@@ -471,16 +498,42 @@ namespace Radar
             }
 
             Color ring, txt;
-            int? pct = _bat != null ? _bat.Percent : null;
-            bool charging = _bat != null && _bat.Charging;
 
-            if (pct == null) { ring = Color.FromArgb(200, 194, 204, 218); txt = T.Sub; }
-            else if (charging) { ring = ColorTranslator.FromHtml("#31c76a"); txt = T.Title; }
-            else if (pct.Value <= 20) { ring = ColorTranslator.FromHtml("#ff5d5d"); txt = ColorTranslator.FromHtml("#c0392b"); }
-            else if (pct.Value < 50) { ring = ColorTranslator.FromHtml("#ffae1a"); txt = T.Title; }
-            else { ring = ColorTranslator.FromHtml("#31c76a"); txt = T.Title; }
+            switch (st)
+            {
+                case BatState.Charging:
+                    ring = ColorTranslator.FromHtml("#31c76a");
+                    txt = ColorTranslator.FromHtml("#1f9d55");
+                    break;
+                case BatState.Online:
+                    if (pct != null && pct.Value <= 15) { ring = ColorTranslator.FromHtml("#ff5d5d"); txt = ColorTranslator.FromHtml("#c0392b"); }
+                    else if (pct != null && pct.Value <= 30) { ring = ColorTranslator.FromHtml("#ffae1a"); txt = T.Title; }
+                    else { ring = ColorTranslator.FromHtml("#31c76a"); txt = T.Title; }
+                    break;
+                case BatState.Sleeping:      // 休眠：虚线圈 + 淡显最后读数
+                    ring = T.Dark ? Color.FromArgb(150, 130, 150, 175) : Color.FromArgb(210, 160, 175, 195);
+                    txt = Color.FromArgb(120, T.Title);
+                    break;
+                case BatState.Off:           // 关闭 / 超出范围：极淡实环 + “--”
+                    ring = T.Dark ? Color.FromArgb(90, 120, 140, 165) : Color.FromArgb(170, 201, 210, 222);
+                    txt = Color.FromArgb(150, T.Sub);
+                    break;
+                default:                     // 无接收器
+                    ring = Color.FromArgb(200, 194, 204, 218);
+                    txt = T.Sub;
+                    break;
+            }
 
-            if (pct != null && pct.Value > 0)
+            if (st == BatState.Sleeping)
+            {
+                using (var pen = new Pen(ring, w))
+                {
+                    pen.DashStyle = DashStyle.Dash;
+                    pen.DashPattern = new[] { 1.4f, 1.1f };
+                    g.DrawArc(pen, arcR, 0, 360);
+                }
+            }
+            else if (st != BatState.Off && st != BatState.NoReceiver && pct != null && pct.Value > 0)
             {
                 using (var pen = new Pen(ring, w))
                 {
@@ -490,9 +543,32 @@ namespace Radar
                 }
             }
 
-            var f = Fonts.Get((pct != null ? 11.5f : 10.5f) * s, true);
-            Dw.Text(g, pct != null ? pct.Value.ToString() : "--", f, txt, r,
-                StringAlignment.Center, StringAlignment.Center);
+            // 环内文字
+            if (pct == null)
+            {
+                Dw.Text(g, "--", Fonts.Get(10.5f * s, true), txt, r,
+                    StringAlignment.Center, StringAlignment.Center);
+                return;
+            }
+
+            string t = pct.Value.ToString();
+            if (st == BatState.Charging)
+            {
+                // 充电：百分比 + 闪电并排
+                var f1 = Fonts.Get((t.Length >= 3 ? 9f : 10f) * s, true);
+                float tw = Dw.Measure(g, t, f1).Width;
+                float bh = 11.5f * s, bw = 5f * s, gap = 1.1f * s;
+                float total = tw + gap + bw;
+                float x0 = r.Left + (r.Width - total) / 2f;
+                Dw.Text(g, t, f1, txt, new RectangleF(x0 - 1f * s, r.Top, tw + 2f * s, r.Height),
+                    StringAlignment.Center, StringAlignment.Center);
+                DrawBolt(g, x0 + tw + gap + bw / 2f, r.Top + r.Height / 2f, bh, txt);
+            }
+            else
+            {
+                var f2 = Fonts.Get((st == BatState.Sleeping ? 10.5f : 11.5f) * s, true);
+                Dw.Text(g, t, f2, txt, r, StringAlignment.Center, StringAlignment.Center);
+            }
         }
 
         // ---------------- 交互 ----------------
@@ -573,18 +649,18 @@ namespace Radar
             }
         }
 
-        public void UpdateBattery(BatteryInfo bi)
+        /// <summary>状态机在后台线程更新，UI 侧只负责重绘与提示。</summary>
+        public void RefreshBatteryUi()
         {
-            _bat = bi;
             Render();
-            string tip = "鼠标电量: --";
-            if (bi != null && bi.Percent != null)
-                tip = (bi.Name ?? "鼠标") + ": " + bi.Percent + "%"
-                      + (bi.Charging ? "（充电中）" : "")
-                      + "  来源 " + bi.Source;
-            else
-                tip = "未检测到罗技接收器（插上接收器并唤醒鼠标，或退出 G HUB 后再试）";
-            _tip.SetToolTip(this, tip);
+            _tip.SetToolTip(this, _batMon.Tip);
+        }
+
+        /// <summary>插拔接收器 / 设备开关机 → 立刻刷新一次。</summary>
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == 0x0219) BatWake.Set();   // WM_DEVICECHANGE
         }
 
         protected override void OnShown(EventArgs e)
