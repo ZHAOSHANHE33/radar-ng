@@ -1,4 +1,4 @@
-// Program.cs — 配置 / 入口 / 托盘 / 电量后台线程
+// Program.cs — 配置 / 入口 / 单实例唤出 / 电量后台线程（无托盘图标，退出走面板底部“关闭”）
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -23,6 +23,7 @@ namespace Radar
         public bool ShowNet = true;
         public bool ShowBattery = true;
         public bool AutoStart = true;
+        public bool ShowTaskbar = false;
         public string Nic = null;
         public int RefreshMs = 1000;
         public int X = -1;
@@ -65,6 +66,7 @@ namespace Radar
                         case "show_net": c.ShowNet = B(v, c.ShowNet); break;
                         case "show_battery": c.ShowBattery = B(v, c.ShowBattery); break;
                         case "auto_start": c.AutoStart = B(v, c.AutoStart); break;
+                        case "show_taskbar": c.ShowTaskbar = B(v, c.ShowTaskbar); break;
                         case "nic": c.Nic = string.IsNullOrEmpty(v) ? null : v; break;
                         case "refresh_ms": c.RefreshMs = I(v, c.RefreshMs); break;
                         case "x": c.X = I(v, c.X); break;
@@ -94,6 +96,7 @@ namespace Radar
                 lines.Add("show_net=" + ShowNet);
                 lines.Add("show_battery=" + ShowBattery);
                 lines.Add("auto_start=" + AutoStart);
+                lines.Add("show_taskbar=" + ShowTaskbar);
                 lines.Add("nic=" + (Nic ?? ""));
                 lines.Add("refresh_ms=" + RefreshMs);
                 lines.Add("x=" + X);
@@ -107,41 +110,37 @@ namespace Radar
     // ==================== 程序入口 ====================
     internal static class Program
     {
+        // 单实例互斥名 / 二次启动唤醒事件名
+        const string MutexName = "RadarNG_SingleInstance_7A3F";
+        const string WakeName = "RadarNG_Wake_7A3F";
+
         [DllImport("shcore.dll")]
         static extern int SetProcessDpiAwareness(int value);
         [DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
 
-        static NotifyIcon _tray;
-        static Icon _icon;
-
-        static Icon BuildIcon()
-        {
-            var bmp = new Bitmap(32, 32);
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                using (var lg = new LinearGradientBrush(new Rectangle(0, 0, 32, 32),
-                    ColorTranslator.FromHtml("#3482FF"), ColorTranslator.FromHtml("#5AA8FF"), 45f))
-                    g.FillEllipse(lg, 1, 1, 30, 30);
-                using (var pen = new Pen(Color.FromArgb(240, 255, 255, 255), 3.6f))
-                {
-                    pen.StartCap = LineCap.Round;
-                    pen.EndCap = LineCap.Round;
-                    g.DrawArc(pen, 9, 9, 14, 14, -90, 280);
-                }
-            }
-            return Icon.FromHandle(bmp.GetHicon());
-        }
-
         [STAThread]
         static void Main()
         {
             bool created;
-            using (var mutex = new Mutex(true, "RadarNG_SingleInstance_7A3F", out created))
+            using (var mutex = new Mutex(true, MutexName, out created))
             {
-                if (!created) return;
+                if (!created)
+                {
+                    // 已经在跑：把那个窗口叫出来（没有托盘图标，不能静默退出，
+                    // 否则用户会以为程序坏了或者自己消失了）
+                    try
+                    {
+                        EventWaitHandle ev;
+                        if (EventWaitHandle.TryOpenExisting(WakeName, out ev))
+                        {
+                            ev.Set();
+                            ev.Dispose();
+                        }
+                    }
+                    catch { }
+                    return;
+                }
 
                 try { SetProcessDpiAwareness(2); }
                 catch { try { SetProcessDPIAware(); } catch { } }
@@ -157,56 +156,23 @@ namespace Radar
 
                 var form = new BarForm();
 
-                _icon = BuildIcon();
-                _tray = new NotifyIcon();
-                _tray.Icon = _icon;
-                _tray.Text = "雷达";
-                _tray.Visible = true;
-
-                var menu = new ContextMenuStrip();
-                menu.Items.Add("显示 / 隐藏", null, delegate
+                // 第二个实例（用户又双击了 exe）会 Set 这个事件，我们把窗口叫到前面
+                var wake = new EventWaitHandle(false, EventResetMode.AutoReset, WakeName);
+                var thWake = new Thread(delegate ()
                 {
-                    if (form.Visible) form.Hide(); else { form.Show(); form.Activate(); }
-                });
-                menu.Items.Add("立即读电量", null, delegate
-                {
-                    ThreadPool.QueueUserWorkItem(delegate
+                    while (true)
                     {
-                        bool present = false;
-                        BatteryInfo bi = null;
-                        try { bi = Logi.Read(out present); } catch { }
-                        try { form.BatMon.Update(bi, present); form.BatWake.Set(); } catch { }
-                        try { form.BeginInvoke(new Action(delegate { form.RefreshBatteryUi(); })); }
+                        try { wake.WaitOne(); } catch { break; }
+                        try { form.BeginInvoke(new Action(delegate { form.WakeUp(); })); }
                         catch { }
-                    });
+                    }
                 });
-                menu.Items.Add("打开设置", null, delegate
-                {
-                    var dlg = new SettingsForm(form.Cfg, form);
-                    var p = new Point(form.Left + form.Width, form.Top + form.Height);
-                    dlg.ShowAt(p);
-                });
-                menu.Items.Add(new ToolStripSeparator());
-                var mAuto = new ToolStripMenuItem("开机启动");
-                mAuto.CheckOnClick = true;
-                mAuto.Checked = form.Cfg.AutoStart;
-                mAuto.Click += delegate
-                {
-                    form.Cfg.AutoStart = mAuto.Checked;
-                    AutoStart.Apply(mAuto.Checked);
-                    form.Cfg.Save();
-                };
-                menu.Items.Add(mAuto);
-                menu.Items.Add("退出", null, delegate
-                {
-                    _tray.Visible = false;
-                    Application.Exit();
-                });
-                _tray.ContextMenuStrip = menu;
-                _tray.DoubleClick += delegate { form.Show(); form.Activate(); };
+                thWake.IsBackground = true;
+                thWake.Name = "radar-wake";
+                thWake.Start();
 
                 // 电量后台线程：状态机驱动，按状态决定下次间隔（充电 10s / 在线 60s / 失联 30s）
-                // 插拔接收器（WM_DEVICECHANGE）、系统唤醒、手动“立即读电量”都会立刻打断等待
+                // 插拔接收器（WM_DEVICECHANGE）和系统唤醒都会立刻打断等待
                 var th = new Thread(delegate ()
                 {
                     bool first = true;
