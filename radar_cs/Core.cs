@@ -1,0 +1,777 @@
+// Core.cs — Win32 互操作 / 系统采样 / 罗技 HID++ 电量 / 系统操作 / 主题与绘制工具
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.IO;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Radar
+{
+    // ============================== Win32 ==============================
+    internal static class Nat
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE { public int CX, CY; public SIZE(int w, int h) { CX = w; CY = h; } }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst,
+            ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey,
+            ref BLENDFUNCTION pblend, int dwFlags);
+
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile,
+                         ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        [DllImport("psapi.dll")]
+        public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+        // ---------- HID ----------
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVICE_INTERFACE_DATA
+        {
+            public int cbSize;
+            public Guid InterfaceClassGuid;
+            public int Flags;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HIDD_ATTRIBUTES
+        {
+            public int Size;
+            public ushort VendorID, ProductID, VersionNumber;
+        }
+
+        [DllImport("hid.dll")] public static extern void HidD_GetHidGuid(out Guid g);
+        [DllImport("hid.dll")] public static extern bool HidD_GetAttributes(IntPtr h, ref HIDD_ATTRIBUTES a);
+        [DllImport("hid.dll", CharSet = CharSet.Unicode)]
+        public static extern bool HidD_GetProductString(IntPtr h, StringBuilder buf, int len);
+        [DllImport("hid.dll")] public static extern bool HidD_SetNumInputBuffers(IntPtr h, int n);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr enumerator, IntPtr parent, int flags);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr info, ref Guid g,
+            int idx, ref SP_DEVICE_INTERFACE_DATA data);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA data,
+            IntPtr detail, int size, out int needed, IntPtr info);
+        [DllImport("setupapi.dll")]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sec,
+            uint disp, uint flags, IntPtr tmpl);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadFile(IntPtr h, byte[] buf, int n, out int read, IntPtr ov);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, IntPtr ov);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr h);
+    }
+
+    // ============================== 字体 ==============================
+    internal static class Fonts
+    {
+        static PrivateFontCollection _pfc;
+        public static string Family = "Microsoft YaHei";
+        static IntPtr _mem = IntPtr.Zero;
+
+        public static void Load()
+        {
+            try
+            {
+                var asm = typeof(Fonts).Assembly;
+                string res = null;
+                foreach (var n in asm.GetManifestResourceNames())
+                    if (n.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase)) { res = n; break; }
+                if (res == null) return;
+
+                byte[] buf;
+                using (var s = asm.GetManifestResourceStream(res))
+                {
+                    buf = new byte[s.Length];
+                    s.Read(buf, 0, buf.Length);
+                }
+                _mem = Marshal.AllocHGlobal(buf.Length);
+                Marshal.Copy(buf, 0, _mem, buf.Length);
+
+                _pfc = new PrivateFontCollection();
+                _pfc.AddMemoryFont(_mem, buf.Length);
+                if (_pfc.Families.Length > 0) Family = _pfc.Families[0].Name;
+            }
+            catch { Family = "Microsoft YaHei"; }
+        }
+
+        public static Font Get(float px, bool bold = false)
+        {
+            try
+            {
+                if (_pfc != null && _pfc.Families.Length > 0)
+                    return new Font(_pfc.Families[0], px, bold ? FontStyle.Bold : FontStyle.Regular,
+                                    GraphicsUnit.Pixel);
+            }
+            catch { }
+            return new Font("Microsoft YaHei", px, bold ? FontStyle.Bold : FontStyle.Regular,
+                            GraphicsUnit.Pixel);
+        }
+    }
+
+    // ============================== 主题 ==============================
+    internal class Theme
+    {
+        public string Name;
+        public bool Dark;
+        public Color Card0, Card1, Card2;
+        public Color Accent0, Accent1;
+        public Color Cpu0, Cpu1;
+        public Color Mem0, Mem1;
+        public Color Title, Sub, Border, Line;
+
+        static Color C(string hex) { return ColorTranslator.FromHtml(hex); }
+
+        public static Theme[] All = new Theme[]
+        {
+            new Theme { Name = "水生蓝", Dark = false,
+                Card0 = C("#ffffff"), Card1 = C("#e6f0ff"), Card2 = C("#d4e6ff"),
+                Accent0 = C("#3482FF"), Accent1 = C("#5AA8FF"),
+                Cpu0 = C("#3482FF"), Cpu1 = C("#6AB3FF"),
+                Mem0 = C("#3FC0A6"), Mem1 = C("#7FE0B0"),
+                Title = C("#233651"), Sub = C("#61748f"), Border = C("#ffffff"), Line = C("#bed0e8") },
+            new Theme { Name = "曜石黑", Dark = true,
+                Card0 = C("#3a455c"), Card1 = C("#262e40"), Card2 = C("#1c2333"),
+                Accent0 = C("#6FA8FF"), Accent1 = C("#9AC4FF"),
+                Cpu0 = C("#5B9EFF"), Cpu1 = C("#8CC0FF"),
+                Mem0 = C("#48C6A8"), Mem1 = C("#7FE0B0"),
+                Title = C("#eef3ff"), Sub = C("#9fb0c8"), Border = C("#4c5872"), Line = C("#4d5a78") },
+            new Theme { Name = "霞光粉", Dark = false,
+                Card0 = C("#ffffff"), Card1 = C("#ffeaf3"), Card2 = C("#ffd9e8"),
+                Accent0 = C("#FF6FA5"), Accent1 = C("#FFA8C8"),
+                Cpu0 = C("#FF7EB3"), Cpu1 = C("#FFB0CF"),
+                Mem0 = C("#A88BFF"), Mem1 = C("#C9AEFF"),
+                Title = C("#4a2337"), Sub = C("#96617a"), Border = C("#ffffff"), Line = C("#f2c2d4") },
+            new Theme { Name = "薄荷青", Dark = false,
+                Card0 = C("#ffffff"), Card1 = C("#e3f9f1"), Card2 = C("#d1f3e6"),
+                Accent0 = C("#25B99A"), Accent1 = C("#6FE0C4"),
+                Cpu0 = C("#2FC0A6"), Cpu1 = C("#7FE0C9"),
+                Mem0 = C("#3FA8E0"), Mem1 = C("#7FCDE8"),
+                Title = C("#16433a"), Sub = C("#5a8a7e"), Border = C("#ffffff"), Line = C("#abdcd1") },
+            new Theme { Name = "暖阳橙", Dark = false,
+                Card0 = C("#ffffff"), Card1 = C("#fff3e0"), Card2 = C("#ffe6ca"),
+                Accent0 = C("#FF9F43"), Accent1 = C("#FFC77E"),
+                Cpu0 = C("#FFB347"), Cpu1 = C("#FFD98E"),
+                Mem0 = C("#FF7E7E"), Mem1 = C("#FFB0A8"),
+                Title = C("#4a3418"), Sub = C("#9a7a4e"), Border = C("#ffffff"), Line = C("#eed1a6") },
+        };
+
+        public static Theme Get(int idx)
+        {
+            if (idx < 0 || idx >= All.Length) idx = 0;
+            return All[idx];
+        }
+    }
+
+    // ============================== 绘制工具 ==============================
+    internal static class Dw
+    {
+        /// <summary>连续圆角（squircle / 超椭圆）路径。</summary>
+        public static GraphicsPath Squircle(RectangleF r, float radius, float n = 4f, int steps = 14)
+        {
+            var path = new GraphicsPath();
+            float rad = Math.Min(radius, Math.Min(r.Width, r.Height) / 2f);
+            if (rad <= 0.3f) { path.AddRectangle(r); return path; }
+
+            float[] cx = { r.Right - rad, r.Right - rad, r.Left + rad, r.Left + rad };
+            float[] cy = { r.Top + rad, r.Bottom - rad, r.Bottom - rad, r.Top + rad };
+            float[] a0 = { -90f, 0f, 90f, 180f };
+
+            var pts = new List<PointF>();
+            for (int k = 0; k < 4; k++)
+            {
+                for (int i = 0; i <= steps; i++)
+                {
+                    double t = (a0[k] + 90.0 * i / steps) * Math.PI / 180.0;
+                    double ct = Math.Cos(t), st = Math.Sin(t);
+                    float dx = (float)(rad * Math.Sign(ct) * Math.Pow(Math.Abs(ct), 2.0 / n));
+                    float dy = (float)(rad * Math.Sign(st) * Math.Pow(Math.Abs(st), 2.0 / n));
+                    pts.Add(new PointF(cx[k] + dx, cy[k] + dy));
+                }
+            }
+            path.AddPolygon(pts.ToArray());
+            return path;
+        }
+
+        /// <summary>柔和外扩阴影（多层低透明度堆叠）。</summary>
+        public static void SoftShadow(Graphics g, RectangleF r, float radius, int layers, float dy, Color c)
+        {
+            for (int i = layers; i >= 1; i--)
+            {
+                var rr = r;
+                rr.Inflate(i, i);
+                rr.Offset(0, dy * i / layers);
+                using (var p = Squircle(rr, radius + i))
+                using (var br = new SolidBrush(Color.FromArgb(Math.Max(2, 10 - i), c)))
+                    g.FillPath(br, p);
+            }
+        }
+
+        public static void Glossy(Graphics g, RectangleF r, float radius, bool dark)
+        {
+            using (var p = Squircle(r, radius))
+            {
+                var st = g.Save();
+                g.SetClip(p);
+                var hr = new RectangleF(r.Left, r.Top, r.Width, r.Height * 0.62f);
+                using (var lg = new LinearGradientBrush(hr,
+                    dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(205, 255, 255, 255),
+                    Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical))
+                    g.FillRectangle(lg, hr);
+                g.Restore(st);
+            }
+        }
+
+        public static void Card(Graphics g, RectangleF r, Theme t, float radius)
+        {
+            using (var p = Squircle(r, radius))
+            {
+                using (var lg = new LinearGradientBrush(new PointF(r.Left, r.Top),
+                    new PointF(r.Right, r.Bottom), t.Card0, t.Card2))
+                {
+                    lg.InterpolationColors = new ColorBlend
+                    {
+                        Colors = new[] { t.Card0, t.Card1, t.Card2 },
+                        Positions = new[] { 0f, 0.5f, 1f }
+                    };
+                    g.FillPath(lg, p);
+                }
+                using (var pen = new Pen(Color.FromArgb(t.Dark ? 110 : 200, t.Border), 1.1f))
+                    g.DrawPath(pen, p);
+            }
+            Glossy(g, r, radius, t.Dark);
+        }
+
+        public static void Text(Graphics g, string s, Font f, Color c, RectangleF r, StringAlignment h,
+            StringAlignment v)
+        {
+            using (var sf = new StringFormat { Alignment = h, LineAlignment = v, FormatFlags = StringFormatFlags.NoWrap })
+            using (var br = new SolidBrush(c))
+                g.DrawString(s, f, br, r, sf);
+        }
+
+        public static SizeF Measure(Graphics g, string s, Font f)
+        {
+            return g.MeasureString(s, f);
+        }
+    }
+
+    // ============================== 系统采样 ==============================
+    internal static class SysMon
+    {
+        static long _i, _k, _u;
+        static bool _has;
+
+        public static float CpuPercent()
+        {
+            long idle, kernel, user;
+            if (!Nat.GetSystemTimes(out idle, out kernel, out user)) return 0f;
+            if (!_has) { _i = idle; _k = kernel; _u = user; _has = true; return 0f; }
+            long di = idle - _i, dk = kernel - _k, du = user - _u;
+            _i = idle; _k = kernel; _u = user;
+            long total = dk + du;
+            if (total <= 0) return 0f;
+            double pct = (total - di) * 100.0 / total;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            return (float)pct;
+        }
+
+        public static float MemPercent(out double usedGB, out double totalGB)
+        {
+            var ms = new Nat.MEMORYSTATUSEX();
+            ms.dwLength = (uint)Marshal.SizeOf(typeof(Nat.MEMORYSTATUSEX));
+            usedGB = 0; totalGB = 0;
+            if (!Nat.GlobalMemoryStatusEx(ref ms)) return 0f;
+            totalGB = ms.ullTotalPhys / 1073741824.0;
+            usedGB = (ms.ullTotalPhys - ms.ullAvailPhys) / 1073741824.0;
+            return ms.dwMemoryLoad;
+        }
+    }
+
+    // ============================== 网络流量 ==============================
+    internal class NetStat
+    {
+        public string NicName = "自动";
+        public double DownBytes, UpBytes;
+        long _lastIn, _lastOut;
+        DateTime _lastT = DateTime.MinValue;
+
+        static readonly string[] VirtualHints =
+        {
+            "vmware", "virtualbox", "hyper-v", "tap-", "tun", "loopback", "npcap",
+            "vgate", "wintun", "wireguard", "zerotier", "clash", "tap-windows"
+        };
+
+        public static string[] ListNics()
+        {
+            var list = new List<string>();
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    list.Add(ni.Name);
+                }
+            }
+            catch { }
+            return list.ToArray();
+        }
+
+        static bool IsVirtual(NetworkInterface ni)
+        {
+            string d = ((ni.Description ?? "") + " " + (ni.Name ?? "")).ToLowerInvariant();
+            foreach (var h in VirtualHints) if (d.Contains(h)) return true;
+            return false;
+        }
+
+        public void AutoPick()
+        {
+            try
+            {
+                NetworkInterface best = null;
+                long bestVal = 0;
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    long val = 0;
+                    try
+                    {
+                        var st = ni.GetIPv4Statistics();
+                        val = st.BytesReceived + st.BytesSent;
+                    }
+                    catch { continue; }
+                    if (IsVirtual(ni)) val -= 1L << 40;      // 虚拟网卡排到最后
+                    if (val > bestVal) { bestVal = val; best = ni; }
+                }
+                if (best != null) NicName = best.Name;
+            }
+            catch { }
+        }
+
+        public void Sample()
+        {
+            long inB = 0, outB = 0;
+            bool found = false;
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    if (!string.IsNullOrEmpty(NicName) && NicName != "自动" && ni.Name != NicName) continue;
+                    try
+                    {
+                        var st = ni.GetIPv4Statistics();
+                        inB += st.BytesReceived;
+                        outB += st.BytesSent;
+                        found = true;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            var now = DateTime.UtcNow;
+            if (!found || _lastT == DateTime.MinValue)
+            {
+                _lastIn = inB; _lastOut = outB; _lastT = now;
+                DownBytes = 0; UpBytes = 0;
+                return;
+            }
+            double sec = (now - _lastT).TotalSeconds;
+            if (sec <= 0.05) return;
+            long dIn = inB - _lastIn, dOut = outB - _lastOut;
+            if (dIn < 0) dIn = 0;
+            if (dOut < 0) dOut = 0;
+            DownBytes = dIn / sec;
+            UpBytes = dOut / sec;
+            _lastIn = inB; _lastOut = outB; _lastT = now;
+        }
+
+        public static string Fmt(double bytesPerSec)
+        {
+            double k = bytesPerSec / 1024.0;
+            if (k < 1) return "0 K/s";
+            if (k < 1000) return k.ToString("0.#") + " K/s";
+            if (k < 1000 * 1000) return (k / 1024).ToString("0.##") + " M/s";
+            return (k / 1048576).ToString("0.##") + " G/s";
+        }
+    }
+
+    // ============================== 罗技 HID++ 电量 ==============================
+    internal class BatteryInfo
+    {
+        public int? Percent;
+        public int? Voltage;
+        public bool Charging;
+        public string Name;
+        public string Source;
+    }
+
+    internal static class Logi
+    {
+        const ushort LOGI_VID = 0x046D;
+        const byte SW_ID = 0x0B;
+        const byte REPORT_LONG = 0x11;
+
+        const ushort F_ROOT = 0x0000;
+        const ushort F_NAME = 0x0005;
+        const ushort F_BATTERY_STATUS = 0x1000;
+        const ushort F_BATTERY_VOLTAGE = 0x1001;
+        const ushort F_UNIFIED_BATTERY = 0x1004;
+
+        static readonly int[][] Curve =
+        {
+            new[] { 3300, 0 }, new[] { 3400, 2 }, new[] { 3500, 6 }, new[] { 3600, 13 },
+            new[] { 3700, 25 }, new[] { 3773, 39 }, new[] { 3850, 52 }, new[] { 3900, 62 },
+            new[] { 3956, 75 }, new[] { 4000, 82 }, new[] { 4100, 93 }, new[] { 4200, 100 },
+        };
+
+        static int VoltageToPercent(int mv)
+        {
+            if (mv <= Curve[0][0]) return 0;
+            if (mv >= Curve[Curve.Length - 1][0]) return 100;
+            for (int i = 0; i < Curve.Length - 1; i++)
+            {
+                int v0 = Curve[i][0], p0 = Curve[i][1];
+                int v1 = Curve[i + 1][0], p1 = Curve[i + 1][1];
+                if (mv >= v0 && mv <= v1)
+                    return (int)Math.Round(p0 + (p1 - p0) * (mv - v0) / (double)(v1 - v0));
+            }
+            return 0;
+        }
+
+        static List<string> FindLogiPaths()
+        {
+            var paths = new List<string>();
+            Guid hidGuid;
+            Nat.HidD_GetHidGuid(out hidGuid);
+            IntPtr set = Nat.SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, 0x12); // PRESENT|DEVICEINTERFACE
+            if (set == IntPtr.Zero || set == new IntPtr(-1)) return paths;
+
+            try
+            {
+                var did = new Nat.SP_DEVICE_INTERFACE_DATA();
+                did.cbSize = Marshal.SizeOf(typeof(Nat.SP_DEVICE_INTERFACE_DATA));
+                for (int i = 0; ; i++)
+                {
+                    if (!Nat.SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref hidGuid, i, ref did)) break;
+
+                    int need = 0;
+                    Nat.SetupDiGetDeviceInterfaceDetail(set, ref did, IntPtr.Zero, 0, out need, IntPtr.Zero);
+                    if (need <= 0) continue;
+
+                    IntPtr buf = Marshal.AllocHGlobal(need);
+                    try
+                    {
+                        // SP_DEVICE_INTERFACE_DETAIL_DATA: cbSize(4) + path
+                        Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                        if (!Nat.SetupDiGetDeviceInterfaceDetail(set, ref did, buf, need, out need, IntPtr.Zero))
+                            continue;
+                        string path = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 4));
+                        if (!string.IsNullOrEmpty(path)) paths.Add(path);
+                    }
+                    finally { Marshal.FreeHGlobal(buf); }
+                }
+            }
+            finally { Nat.SetupDiDestroyDeviceInfoList(set); }
+
+            // 只留罗技设备
+            var logi = new List<string>();
+            foreach (var p in paths)
+            {
+                IntPtr h = Nat.CreateFile(p, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // read/write share, OPEN_EXISTING
+                if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
+                try
+                {
+                    var attr = new Nat.HIDD_ATTRIBUTES();
+                    attr.Size = Marshal.SizeOf(typeof(Nat.HIDD_ATTRIBUTES));
+                    if (Nat.HidD_GetAttributes(h, ref attr) && attr.VendorID == LOGI_VID)
+                        logi.Add(p);
+                }
+                finally { Nat.CloseHandle(h); }
+            }
+            return logi;
+        }
+
+        static IntPtr Open(string path)
+        {
+            IntPtr h = Nat.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) return IntPtr.Zero;
+            Nat.HidD_SetNumInputBuffers(h, 64);
+            return h;
+        }
+
+        static byte[] Request(IntPtr h, byte devIdx, byte featIdx, byte func, byte[] pars)
+        {
+            var rep = new byte[20];
+            rep[0] = REPORT_LONG;
+            rep[1] = devIdx;
+            rep[2] = featIdx;
+            rep[3] = (byte)((SW_ID << 4) | (func & 0x0F));
+            if (pars != null)
+                for (int i = 0; i < pars.Length && i < 16; i++) rep[4 + i] = pars[i];
+
+            int written;
+            if (!Nat.WriteFile(h, rep, rep.Length, out written, IntPtr.Zero)) return null;
+
+            var buf = new byte[20];
+            int read;
+            if (!Nat.ReadFile(h, buf, buf.Length, out read, IntPtr.Zero)) return null;
+            if (read < 4) return null;
+            return buf;
+        }
+
+        static int? FeatureIndex(IntPtr h, byte devIdx, ushort featureId)
+        {
+            var r = Request(h, devIdx, 0x00, 1, new[] { (byte)(featureId >> 8), (byte)(featureId & 0xFF) });
+            if (r == null || (r[3] & 0x80) != 0) return null;
+            return r[4];
+        }
+
+        static string DeviceName(IntPtr h, byte devIdx)
+        {
+            int? idx = FeatureIndex(h, devIdx, F_NAME);
+            if (idx == null) return null;
+            var r = Request(h, devIdx, (byte)idx.Value, 1, null);
+            if (r == null || (r[3] & 0x80) != 0) return null;
+
+            var sb = new StringBuilder();
+            for (int i = 4; i < 20; i++)
+            {
+                if (r[i] == 0) break;
+                sb.Append((char)r[i]);
+            }
+            string s = sb.ToString().Trim();
+            return s.Length > 0 ? s : null;
+        }
+
+        static BatteryInfo ReadIndex(IntPtr h, byte devIdx)
+        {
+            // 1) Unified Battery 0x1004 func 1
+            int? fi = FeatureIndex(h, devIdx, F_UNIFIED_BATTERY);
+            if (fi != null)
+            {
+                var r = Request(h, devIdx, (byte)fi.Value, 1, null);
+                if (r != null && (r[3] & 0x80) == 0 && r[4] <= 100)
+                {
+                    return new BatteryInfo
+                    {
+                        Percent = r[4],
+                        Charging = (r[5] & 0x01) != 0,
+                        Name = DeviceName(h, devIdx),
+                        Source = "0x1004"
+                    };
+                }
+            }
+
+            // 2) Battery Status 0x1000 func 0
+            fi = FeatureIndex(h, devIdx, F_BATTERY_STATUS);
+            if (fi != null)
+            {
+                var r = Request(h, devIdx, (byte)fi.Value, 0, null);
+                if (r != null && (r[3] & 0x80) == 0 && r[4] <= 100)
+                {
+                    return new BatteryInfo
+                    {
+                        Percent = r[4],
+                        Charging = (r[5] & 0x04) != 0,
+                        Name = DeviceName(h, devIdx),
+                        Source = "0x1000"
+                    };
+                }
+            }
+
+            // 3) Battery Voltage 0x1001 func 0
+            fi = FeatureIndex(h, devIdx, F_BATTERY_VOLTAGE);
+            if (fi != null)
+            {
+                var r = Request(h, devIdx, (byte)fi.Value, 0, null);
+                if (r != null && (r[3] & 0x80) == 0)
+                {
+                    int mv = (r[4] << 8) | r[5];
+                    if (mv > 2500 && mv < 5000)
+                    {
+                        return new BatteryInfo
+                        {
+                            Percent = VoltageToPercent(mv),
+                            Voltage = mv,
+                            Name = DeviceName(h, devIdx),
+                            Source = "0x1001估算"
+                        };
+                    }
+                }
+            }
+            return null;
+        }
+
+        public static BatteryInfo Read()
+        {
+            List<string> paths;
+            try { paths = FindLogiPaths(); }
+            catch { return null; }
+            if (paths.Count == 0) return null;
+
+            foreach (var path in paths)
+            {
+                IntPtr h = Open(path);
+                if (h == IntPtr.Zero) continue;
+                try
+                {
+                    byte[] idxs = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xFF, 0x00 };
+                    foreach (byte di in idxs)
+                    {
+                        BatteryInfo bi = null;
+                        try { bi = ReadIndex(h, di); } catch { }
+                        if (bi != null) return bi;
+                        if (di == 0x03) break;   // 接收器最多 3 个通道就够，避免太久
+                    }
+                }
+                catch { }
+                finally { Nat.CloseHandle(h); }
+            }
+            return null;
+        }
+    }
+
+    // ============================== 系统操作 ==============================
+    internal static class Ops
+    {
+        static readonly HashSet<string> Protected = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "system", "idle", "csrss", "wininit", "winlogon", "services", "lsass",
+            "smss", "svchost", "dwm", "explorer", "fontdrvhost", "registry",
+            "memory compression", "msmpeng", "audiodg", "sihost", "ctfmon",
+            "taskhostw", "runtimebroker", "searchhost", "startmenuexperiencehost"
+        };
+
+        /// <summary>清理所有进程工作集，返回处理进程数与释放字节数。</summary>
+        public static int ReleaseMemory(out long freedBytes)
+        {
+            freedBytes = 0;
+            double before;
+            double total;
+            SysMon.MemPercent(out before, out total);
+
+            int n = 0;
+            foreach (var p in Process.GetProcesses())
+            {
+                try
+                {
+                    if (Nat.EmptyWorkingSet(p.Handle)) n++;
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+
+            double after;
+            SysMon.MemPercent(out after, out total);
+            freedBytes = (long)Math.Max(0, (before - after) * 1073741824.0);
+            return n;
+        }
+
+        /// <summary>把高占用且非关键的进程降到 BelowNormal 优先级，返回影响的进程数。</summary>
+        public static int LowerCpu(out int freedPct, out List<string> details)
+        {
+            freedPct = 0;
+            details = new List<string>();
+            var targets = new List<Tuple<Process, float>>();
+
+            int cores = Environment.ProcessorCount;
+            foreach (var p in Process.GetProcesses())
+            {
+                try
+                {
+                    if (p.Id <= 4) { p.Dispose(); continue; }
+                    string nm = p.ProcessName;
+                    if (Protected.Contains(nm.ToLowerInvariant())) { p.Dispose(); continue; }
+                    if (p.PriorityClass == ProcessPriorityClass.BelowNormal ||
+                        p.PriorityClass == ProcessPriorityClass.Idle) { p.Dispose(); continue; }
+                    if (p.MainWindowHandle == IntPtr.Zero && p.WorkingSet64 < 200L * 1024 * 1024)
+                    { p.Dispose(); continue; }
+                    targets.Add(Tuple.Create(p, 0f));
+                }
+                catch { try { p.Dispose(); } catch { } }
+            }
+
+            // 用 CPU 时间差分粗估占用，挑占用最高的几个
+            var snap = new Dictionary<int, TimeSpan>();
+            foreach (var t in targets)
+            {
+                try { snap[t.Item1.Id] = t.Item1.TotalProcessorTime; } catch { }
+            }
+            System.Threading.Thread.Sleep(350);
+
+            var scored = new List<Tuple<Process, double>>();
+            foreach (var t in targets)
+            {
+                try
+                {
+                    TimeSpan prev;
+                    if (!snap.TryGetValue(t.Item1.Id, out prev)) continue;
+                    double ms = (t.Item1.TotalProcessorTime - prev).TotalMilliseconds;
+                    double pct = ms / (350.0 * cores) * 100.0;
+                    if (pct >= 0.5) scored.Add(Tuple.Create(t.Item1, pct));
+                }
+                catch { }
+            }
+            scored.Sort((a, b) => b.Item2.CompareTo(a.Item2));
+
+            int n = 0;
+            double sum = 0;
+            for (int i = 0; i < scored.Count && i < 6; i++)
+            {
+                var p = scored[i].Item1;
+                try
+                {
+                    p.PriorityClass = ProcessPriorityClass.BelowNormal;
+                    n++;
+                    sum += scored[i].Item2;
+                    details.Add(p.ProcessName + " " + scored[i].Item2.ToString("0") + "%");
+                }
+                catch { }
+            }
+            freedPct = (int)Math.Round(sum);
+            foreach (var t in targets) { try { t.Item1.Dispose(); } catch { } }
+            return n;
+        }
+    }
+}
