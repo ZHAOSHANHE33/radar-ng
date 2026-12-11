@@ -1,7 +1,7 @@
 # 雷达（Radar）— 桌面系统监控悬浮条
 
 > 仿软媒雷达的横向紧凑条：**CPU / 内存 / 上下行网速 / 罗技鼠标电量**，点 CPU 数值降载、点内存数值释放。
-> 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 387 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
+> 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 405 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
 
 本文件面向**接手的开发者或 AI**：包含架构、坐标系、UI 规格、配置项、HID++ 协议细节、以及一堆"改了会踩坑"的不变量。**动手改代码前请先读第 7 节的不变量清单。**
 
@@ -13,7 +13,7 @@
 |---|---|
 | 语言 / 框架 | C# / .NET Framework 4.8（`net48`），WinForms 仅为壳，界面全自绘 |
 | 代码量 | `Core.cs` 866 行 / `UI.cs` 963 行 / `Program.cs` 231 行 |
-| 产物 | GitHub Actions artifact 里的 `Radar.exe`，约 387 KB（字体已内嵌，395,776 字节，随提交小幅浮动） |
+| 产物 | GitHub Actions artifact 里的 `Radar.exe`，约 405 KB（字体已内嵌，414,208 字节，随提交小幅浮动） |
 | 交付位置 | `C:\Users\18062\Desktop\radar\雷达.exe`（替换这个文件即为更新） |
 | 配置 | `%APPDATA%\RadarNG\config.ini`（首次运行自动生成） |
 | 单实例 | 互斥量 `RadarNG_SingleInstance_7A3F`，第二个实例直接退出 |
@@ -140,7 +140,8 @@ git tag v2.1.0 && git push origin v2.1.0      # 或走 API 创建 refs/tags/v2.1
 |---|---|
 | 左键点 CPU 槽 | `TriggerCpu()`：把占用最高、非关键的前 6 个进程降到 `BelowNormal`，结果用气泡报出（先「正在降载中」，再「已降载 N 个进程 / 预计 CPU 占用 -X%」） |
 | 左键点内存槽 | `TriggerMem()`：对所有进程 `EmptyWorkingSet`（白名单跳过系统关键进程），气泡报「释放 192.3 MB / 清理 N 个进程的工作集」 |
-| 双击 | 同 `TriggerCpu()` |
+| 双击 CPU / 内存 | 同 `TriggerCpu()` |
+| 双击流量段 | 打开「进程网速」列表窗口（`NetListForm`），首次打开会弹 UAC 启动提权采集器 |
 | 右键 | 打开设置面板（`OnDeactivate` 自动关闭，但改配置期间 `_busy=true` 时不关） |
 | 滚轮 | 透明度 35↔100，步进 4，立即落盘 |
 | 左键拖动 | 位移 > 2px 才判定为拖拽；松手`SavePos()` + `TryDock()` |
@@ -165,6 +166,28 @@ git tag v2.1.0 && git push origin v2.1.0      # 或走 API 创建 refs/tags/v2.1
 - 复用单个实例（`BarForm._toast`）。连点第二次进来 `_phase` 直接设 1（停留态），不会重新从半透明淡入，避免闪一下。
 - 文案诚实性：CPU 降优先级**不会**让占用凭空减少，所以副行必须写「预计」；没有可操作对象时不硬凑成功文案，改为「暂无可降载的进程」/「暂无可释放的内存」。
 - 内存数字来自 `Ops.ReleaseMemory` 前后两次系统总占用差（≥512 KB 才报「释放 x.x MB」，否则视为无可释放）。
+
+### 进程网速列表（`NetListForm` + `NetMon`，双击流量段）
+
+软媒“网络监控”里按进程列下载/上传速度的实现。Windows **没有免提权的每进程实时网速 API**，所以采用**按需提权子进程 + ETW**：
+
+| 角色 | 做什么 |
+|---|---|
+| 主程序（始终非提权） | 双击流量段 → `NetListForm`；`ProcessStartInfo.Verb = "runas"` 启动同一个 exe 的 `--netmon <pipe> <parentPid>`；1s 刷新列表，关窗写 `X` 结束采集 |
+| `--netmon` 子进程（提权） | 命名管道服务端 → `StartTraceW` 开实时会话 `RadarNGNetMon7A3F` → `EnableTraceEx2` 启用 `Microsoft-Windows-Kernel-Network` → `ProcessTrace` 回调按 PID 累加字节 → 每 500ms 推送增量 |
+
+**ETW 关键参数**（写死在 `NetMon.cs`，改之前先查微软文档）：
+
+- Provider GUID：`7dd42a49-5329-4832-8dfd-43d979153a88`
+- Keyword：`0x8000000000000030`（IPv4 `0x10` | IPv6 `0x20`），Level 4
+- 发送事件 ID：10 / 26（TCPv4/v6）、42 / 58（UDPv4/v6）；接收：11 / 27、43 / 59
+- UserData 前 8 字节是 `PID (UInt32)` + `size (UInt32)`，直接读；不要用 header 里的 ProcessId（可能是系统进程）
+- x64 偏移：`EVENT_RECORD` 的 `EventDescriptor.Id@40`、`UserDataLength@86`、`UserData@96`；`EVENT_TRACE_PROPERTIES` 的 `LoggerNameOffset@116`；`EVENT_TRACE_LOGFILEW` 的 `EventRecordCallback@496`
+- `PROCESS_TRACE_MODE_REAL_TIME(0x100) | PROCESS_TRACE_MODE_EVENT_RECORD(0x10000000)` —— 后者是高比特位，写成 `0x20` 会导致一个事件都收不到
+
+**故障排查**：采集器把运行日志写到 `%LOCALAPPDATA%\RadarNG\netmon.log`（StartTrace / EnableTraceEx2 / OpenTrace 每步的错误码都在里面）。列表标题的状态有「正在连接 / 采集中 / 已取消 / 采集器已断开 / ERR|…」。UAC 点“否”会显示「已取消」，不影响主程序；点云栓图标重新打开即可再试。上次会话残留时 `StartTrace` 会返回 1830，代码会先 `ControlTrace(STOP)` 再重试。
+
+**已知边界**：① 每次打开都要过一次 UAC（想去掉就得装计划任务，破坏绿色属性）；② 采集器在父进程退出后才结束，关列表窗只是停推数据；③ 子进程拿不到管理员权限时列表显示 `ERR|无法启动系统追踪（错误 5）`；④ ETW 是包级统计，与网卡计数器会有一点偏差（重传、回环、UDP 短包）。
 
 ### 没有托盘图标（照软媒雷达的做法）
 
@@ -200,6 +223,8 @@ git tag v2.1.0 && git push origin v2.1.0      # 或走 API 创建 refs/tags/v2.1
 13. **气泡必须是独立窗口且不抢焦点**：`ToastForm` 继承 `LayeredForm`、加 `WS_EX_NOACTIVATE` + `ShowWithoutActivation`。若改成在 `BarForm` 里画，气泡会超出条子的画布被裁掉；若忘了 `NOACTIVATE`，点击后焦点会从当前窗口被抢走（打字时尤其明显）。
 14. **气泡文案的每个汉字都必须在字体子集里**：`assets/OPPOSans-Subset.ttf` 只有 518 个字形，缺字会 fallback 到微软雅黑（字形不一致）。加文案前用 `fontTools` 查 `getBestCmap()`，已知缺：`较`、`档`、`没`、`缩`、`−`(U+2212)、`…`(U+2026)；要么换词，要么重新跑子集化。
 15. **圆角用哪个函数**：胶囊（开关、按钮）用 `Dw.Pill()`，普通圆角矩形（气泡）用 `Dw.RoundRect()`，`Dw.Squircle()` 是超椭圆（曲线偏方，已被用户否过一次）。
+16. **提权子进程不要碰单实例互斥**：`Program.Main(string[] args)` 必须先处理 `--netmon`，再创建 `RadarNG_SingleInstance_7A3F`，否则子进程会当成“第二次双击”直接退出，列表永远停在「正在连接」。
+17. **新增中文文案先查字体子集**：518 字形里没有 `提`、`权`、`双`、`槽`、`络`、`活`、`启`、`称`、`闭`、`较`、`档`、`没`、`缩`、`−`(U+2212)、`…`(U+2026)。列表/气泡文案已改用「已取消」「点流量段可再开」「退出」等替代说法。
 ---
 
 ## 8. 配置项（`%APPDATA%\RadarNG\config.ini`）
