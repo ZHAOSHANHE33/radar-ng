@@ -162,35 +162,35 @@ namespace Radar
         public static Theme[] All = new Theme[]
         {
             new Theme { Name = "水生蓝", Dark = false,
-                Card0 = C("#ffffff"), Card1 = C("#e6f0ff"), Card2 = C("#d4e6ff"),
+                Card0 = C("#FDFDFE"), Card1 = C("#F6FAFF"), Card2 = C("#EEF5FF"),
                 Accent0 = C("#3482FF"), Accent1 = C("#5AA8FF"),
-                Cpu0 = C("#3482FF"), Cpu1 = C("#6AB3FF"),
-                Mem0 = C("#3FC0A6"), Mem1 = C("#7FE0B0"),
-                Title = C("#233651"), Sub = C("#61748f"), Border = C("#ffffff"), Line = C("#bed0e8") },
+                Cpu0 = C("#8A9AAF"), Cpu1 = C("#8A9AAF"),
+                Mem0 = C("#8A9AAF"), Mem1 = C("#8A9AAF"),
+                Title = C("#1D2B3F"), Sub = C("#52647D"), Border = C("#FFFFFF"), Line = C("#D8E2EF") },
             new Theme { Name = "曜石黑", Dark = true,
-                Card0 = C("#3a455c"), Card1 = C("#262e40"), Card2 = C("#1c2333"),
+                Card0 = C("#202734"), Card1 = C("#181E29"), Card2 = C("#12161C"),
                 Accent0 = C("#6FA8FF"), Accent1 = C("#9AC4FF"),
-                Cpu0 = C("#5B9EFF"), Cpu1 = C("#8CC0FF"),
-                Mem0 = C("#48C6A8"), Mem1 = C("#7FE0B0"),
-                Title = C("#eef3ff"), Sub = C("#9fb0c8"), Border = C("#4c5872"), Line = C("#4d5a78") },
+                Cpu0 = C("#8998AE"), Cpu1 = C("#8998AE"),
+                Mem0 = C("#8998AE"), Mem1 = C("#8998AE"),
+                Title = C("#F4F7FB"), Sub = C("#A9B6C8"), Border = C("#3A465A"), Line = C("#354156") },
             new Theme { Name = "霞光粉", Dark = false,
-                Card0 = C("#ffffff"), Card1 = C("#ffeaf3"), Card2 = C("#ffd9e8"),
+                Card0 = C("#FFFDFE"), Card1 = C("#FFF7FA"), Card2 = C("#FFF0F6"),
                 Accent0 = C("#FF6FA5"), Accent1 = C("#FFA8C8"),
-                Cpu0 = C("#FF7EB3"), Cpu1 = C("#FFB0CF"),
-                Mem0 = C("#A88BFF"), Mem1 = C("#C9AEFF"),
-                Title = C("#4a2337"), Sub = C("#96617a"), Border = C("#ffffff"), Line = C("#f2c2d4") },
+                Cpu0 = C("#A58A98"), Cpu1 = C("#A58A98"),
+                Mem0 = C("#A58A98"), Mem1 = C("#A58A98"),
+                Title = C("#3A2A35"), Sub = C("#855267"), Border = C("#FFFFFF"), Line = C("#F1D9E3") },
             new Theme { Name = "薄荷青", Dark = false,
-                Card0 = C("#ffffff"), Card1 = C("#e3f9f1"), Card2 = C("#d1f3e6"),
+                Card0 = C("#FDFEFE"), Card1 = C("#F5FCF9"), Card2 = C("#ECF9F4"),
                 Accent0 = C("#25B99A"), Accent1 = C("#6FE0C4"),
-                Cpu0 = C("#2FC0A6"), Cpu1 = C("#7FE0C9"),
-                Mem0 = C("#3FA8E0"), Mem1 = C("#7FCDE8"),
-                Title = C("#16433a"), Sub = C("#5a8a7e"), Border = C("#ffffff"), Line = C("#abdcd1") },
+                Cpu0 = C("#7A9A92"), Cpu1 = C("#7A9A92"),
+                Mem0 = C("#7A9A92"), Mem1 = C("#7A9A92"),
+                Title = C("#1D3D36"), Sub = C("#406F65"), Border = C("#FFFFFF"), Line = C("#CFE9E1") },
             new Theme { Name = "暖阳橙", Dark = false,
-                Card0 = C("#ffffff"), Card1 = C("#fff3e0"), Card2 = C("#ffe6ca"),
+                Card0 = C("#FFFEFC"), Card1 = C("#FFF9F1"), Card2 = C("#FFF3E4"),
                 Accent0 = C("#FF9F43"), Accent1 = C("#FFC77E"),
-                Cpu0 = C("#FFB347"), Cpu1 = C("#FFD98E"),
-                Mem0 = C("#FF7E7E"), Mem1 = C("#FFB0A8"),
-                Title = C("#4a3418"), Sub = C("#9a7a4e"), Border = C("#ffffff"), Line = C("#eed1a6") },
+                Cpu0 = C("#AA9274"), Cpu1 = C("#AA9274"),
+                Mem0 = C("#AA9274"), Mem1 = C("#AA9274"),
+                Title = C("#4A3418"), Sub = C("#7D5C34"), Border = C("#FFFFFF"), Line = C("#F0DEC5") },
         };
 
         public static Theme Get(int idx)
@@ -276,7 +276,7 @@ namespace Radar
                 using (var pen = new Pen(Color.FromArgb(t.Dark ? 110 : 200, t.Border), 1.1f))
                     g.DrawPath(pen, p);
             }
-            Glossy(g, r, radius, t.Dark);
+            // 精修版去掉顶部高光，只保留弱渐变与细描边。
         }
 
         public static void Text(Graphics g, string s, Font f, Color c, RectangleF r, StringAlignment h,
