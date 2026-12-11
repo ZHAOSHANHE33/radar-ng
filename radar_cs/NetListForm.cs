@@ -28,7 +28,7 @@ namespace Radar
 
         readonly BarForm _owner;
         readonly Theme _t;
-        readonly Timer _timer = new Timer();
+        readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
         readonly object _lock = new object();
 
         NamedPipeClientStream _client;
