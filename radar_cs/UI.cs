@@ -32,7 +32,10 @@ namespace Radar
             {
                 var cp = base.CreateParams;
                 cp.ExStyle |= 0x00080000;   // WS_EX_LAYERED
-                cp.ExStyle |= 0x00000080;   // WS_EX_TOOLWINDOW（不进 Alt+Tab）
+                // 默认当工具窗（不进 Alt+Tab / 任务栏）；勾了“在任务栏显示”换回普通窗，
+                // 否则一旦窗口跑到屏幕外就只能去任务管理器杀进程。
+                if (ShowInTaskbar) cp.ExStyle |= 0x00040000;   // WS_EX_APPWINDOW
+                else cp.ExStyle |= 0x00000080;                 // WS_EX_TOOLWINDOW
                 return cp;
             }
         }
@@ -109,6 +112,7 @@ namespace Radar
 
         public AppCfg Cfg;
         public Theme T;
+        string _nicCfg;        // 已生效的网卡配置，避免每次重绘都重扫网卡列表
         readonly NetStat _net = new NetStat();
         readonly Timer _timer = new Timer();
         readonly ToolTip _tip = new ToolTip();
@@ -145,6 +149,8 @@ namespace Radar
             T = Theme.Get(Cfg.Theme);
             Text = "雷达";
             TopMost = Cfg.AlwaysOnTop;
+            ShowInTaskbar = Cfg.ShowTaskbar;
+            if (Cfg.ShowTaskbar) { try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { } }
 
             if (!string.IsNullOrEmpty(Cfg.Nic)) _net.NicName = Cfg.Nic;
             else _net.AutoPick();
@@ -283,17 +289,27 @@ namespace Radar
             _cardW = (float)Math.Round(w);
         }
 
+        /// <summary>把当前 Cfg 立刻应用到悬浮条。面板里所有开关都是即时生效，没有“完成”按钮。</summary>
         public void Reload()
         {
-            Cfg = global::Radar.AppCfg.Load();
             T = Theme.Get(Cfg.Theme);
             TopMost = Cfg.AlwaysOnTop;
             _timer.Interval = Math.Max(400, Cfg.RefreshMs);
-            _net.NicName = string.IsNullOrEmpty(Cfg.Nic) ? "自动" : Cfg.Nic;
-            if (_net.NicName == "自动") _net.AutoPick();
+
+            string want = string.IsNullOrEmpty(Cfg.Nic) ? "自动" : Cfg.Nic;
+            if (_nicCfg != want)
+            {
+                _nicCfg = want;
+                _net.NicName = want;
+                if (want == "自动") _net.AutoPick();
+            }
+
+            if (ShowInTaskbar != Cfg.ShowTaskbar) SetTaskbar(Cfg.ShowTaskbar);
+
             ApplySize();
-            Render();
-            TryDock();
+            if (_docked) SetDockOpen(!_collapsed);        // 宽度变了，贴边态要重算
+            if (!Cfg.EdgeCollapse) UnDock(); else TryDock();
+            Render(); Push();
         }
 
         void Sample()
@@ -673,15 +689,63 @@ namespace Radar
                 var wa = Screen.PrimaryScreen.WorkingArea;
                 Location = new Point(wa.Right - Width - 40, wa.Top + 40);
             }
+            if (!IsOnScreen()) ResetPosition();   // 拔了外接屏 / 改过分辨率
             Render();
             TryDock();
+        }
+
+        /// <summary>窗口是否还有足够面积落在某个屏幕的工作区内。</summary>
+        public bool IsOnScreen()
+        {
+            var r = new Rectangle(Location, Size);
+            foreach (var sc in Screen.AllScreens)
+            {
+                var x = Rectangle.Intersect(r, sc.WorkingArea);
+                if (x.Width >= 40 && x.Height >= 20) return true;
+            }
+            return false;
+        }
+
+        /// <summary>把窗口挪回主屏右上角（面板里的“重置位置”、窗口丢失时用）。</summary>
+        public void ResetPosition()
+        {
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(wa.Right - Width - 40, wa.Top + 40);
+            Cfg.X = Left; Cfg.Y = Top;
+            try { Cfg.Save(); } catch { }
+            Render(); Push();
+        }
+
+        /// <summary>勾选“在任务栏显示”时切换窗口样式（工具窗 <-> 普通窗）。</summary>
+        public void SetTaskbar(bool on)
+        {
+            try
+            {
+                ShowInTaskbar = on;
+                if (on) { try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { } }
+                TopMost = Cfg.AlwaysOnTop;
+                Render(); Push();
+            }
+            catch { }
+        }
+
+        /// <summary>第二个实例被启动时（用户又双击了 exe），把已有窗口叫出来。</summary>
+        public void WakeUp()
+        {
+            if (!Visible) Show();
+            if (_collapsed) SetDockOpen(true);
+            if (!IsOnScreen()) ResetPosition();
+            TopMost = Cfg.AlwaysOnTop;
+            Activate();
+            BringToFront();
+            Render(); Push();
         }
     }
 
     // ==================== 设置面板 ====================
     internal class SettingsForm : LayeredForm
     {
-        const float CARD_W = 234f, CARD_H = 396f;
+        const float CARD_W = 234f, CARD_H = 424f;
 
         readonly AppCfg _cfg;
         readonly BarForm _owner;
@@ -696,6 +760,7 @@ namespace Radar
 
         string[] _nics;
         bool _dirty;
+        bool _busy;            // 正在把配置应用到悬浮条，期间别因为失焦把自己关掉
         RectangleF _sliderTrack;
         bool _sliderDragging;
 
@@ -727,6 +792,7 @@ namespace Radar
         protected override void OnDeactivate(EventArgs e)
         {
             base.OnDeactivate(e);
+            if (_busy) return;          // 改配置时悬浮条会短暂抢焦点，别跟着把面板关掉
             if (!IsDisposed) Close();
         }
 
@@ -735,7 +801,7 @@ namespace Radar
             base.OnClosed(e);
             if (_dirty)
             {
-                _cfg.Save();
+                try { _cfg.Save(); } catch { }
                 _owner.Reload();
             }
         }
@@ -814,7 +880,7 @@ namespace Radar
 
             // ---- 分组1：开关 ----
             float pitch = (TG_H + TG_GAP) * s;
-            float h1 = (6f + TG_H * 3f + TG_GAP * 2f + 6f) * s;   // 3 行开关 + 上下留白
+            float h1 = (6f + TG_H * 4f + TG_GAP * 3f + 6f) * s;   // 4 行开关 + 上下留白
             Sec(g, x, y, w, h1);
             float ry = y + 6f * s;
             float tgX = x + w - 11f * s - TG_W * s;
@@ -825,7 +891,7 @@ namespace Radar
                 StringAlignment.Near, StringAlignment.Center);
             Toggle(g, tgX, ry, _cfg.AlwaysOnTop, delegate
             {
-                _cfg.AlwaysOnTop = !_cfg.AlwaysOnTop; _dirty = true; Render();
+                _cfg.AlwaysOnTop = !_cfg.AlwaysOnTop; Commit(); Render();
             });
             ry += pitch;
             Dw.Text(g, "贴边时收起", fTitle, _t.Title,
@@ -833,7 +899,7 @@ namespace Radar
                 StringAlignment.Near, StringAlignment.Center);
             Toggle(g, tgX, ry, _cfg.EdgeCollapse, delegate
             {
-                _cfg.EdgeCollapse = !_cfg.EdgeCollapse; _dirty = true; Render();
+                _cfg.EdgeCollapse = !_cfg.EdgeCollapse; Commit(); Render();
             });
             ry += pitch;
             Dw.Text(g, "开机自动启动", fTitle, _t.Title,
@@ -843,8 +909,18 @@ namespace Radar
             {
                 _cfg.AutoStart = !_cfg.AutoStart;
                 // 写注册表失败时回滚，开关保持关闭状态
-                if (AutoStart.Apply(_cfg.AutoStart)) _dirty = true;
-                else _cfg.AutoStart = !_cfg.AutoStart;
+                if (AutoStart.Apply(_cfg.AutoStart)) Commit();
+                else _cfg.AutoStart = !_cfg.AutoStart;   // 写注册表失败则回滚
+                Render();
+            });
+            ry += pitch;
+            Dw.Text(g, "在任务栏显示", fTitle, _t.Title,
+                new RectangleF(x + 11f * s, ry, lbW, TG_H * s),
+                StringAlignment.Near, StringAlignment.Center);
+            Toggle(g, tgX, ry, _cfg.ShowTaskbar, delegate
+            {
+                _cfg.ShowTaskbar = !_cfg.ShowTaskbar;
+                Commit();
                 Render();
             });
             y += h1 + 7f * s;
@@ -877,7 +953,7 @@ namespace Radar
                 {
                     R = new RectangleF(cr.Left - 3f * s, cr.Top - 3f * s,
                                        cr.Width + 6f * s, cr.Height + 6f * s),
-                    A = delegate { _cfg.Theme = idx; _dirty = true; Render(); }
+                    A = delegate { _cfg.Theme = idx; Commit(); Render(); }
                 });
                 dx += 27f * s;
             }
@@ -916,7 +992,7 @@ namespace Radar
                         if ((_cfg.Nic ?? null) == list[i]) { ci = i; break; }
                     ci = (ci + 1) % list.Count;
                     _cfg.Nic = list[ci];
-                    _dirty = true; Render();
+                    Commit(); Render();
                 }
             });
 
@@ -953,6 +1029,10 @@ namespace Radar
             Dw.Text(g, "显示项目", fSub, _t.Sub,
                 new RectangleF(x + 11f * s, y + 4f * s, w - 22f * s, 14f * s),
                 StringAlignment.Near, StringAlignment.Center);
+            var rpR = new RectangleF(x + w - 11f * s - 54f * s, y + 4f * s, 54f * s, 14f * s);
+            Dw.Text(g, "重置位置", fSmall, _t.Accent0, rpR,
+                StringAlignment.Far, StringAlignment.Center);
+            _hits.Add(new Hit { R = rpR, A = delegate { _owner.ResetPosition(); } });
 
             string[] labels = { "CPU", "内存", "流量", "电量" };
             Func<bool>[] getters =
@@ -977,7 +1057,7 @@ namespace Radar
                         case 2: _cfg.ShowNet = !_cfg.ShowNet; break;
                         case 3: _cfg.ShowBattery = !_cfg.ShowBattery; break;
                     }
-                    _dirty = true; Render();
+                    Commit(); Render();
                 });
                 Dw.Text(g, labels[i], fSmall, _t.Title,
                     new RectangleF(cx0 + (TG_W + 7f) * s, cy0, cw - (TG_W + 7f) * s, TG_H * s),
@@ -985,16 +1065,34 @@ namespace Radar
             }
             y += h4 + 9f * s;
 
-            // ---- 完成按钮 ----
+            // ---- 关闭（退出程序）----
+            // 所有开关都是即时生效，所以不再需要“完成”，只留一个按钮，样式与原来的完成按钮完全一致
             var br2 = new RectangleF(x, y, w, 32f * s);
             using (var lg = new LinearGradientBrush(
                 new PointF(br2.Left, br2.Top), new PointF(br2.Right, br2.Bottom),
                 _t.Accent0, _t.Accent1))
             using (var p = Dw.Pill(br2))
                 g.FillPath(lg, p);
-            Dw.Text(g, "完成", Fonts.Get(13f * s, true), Color.White, br2,
+            Dw.Text(g, "关闭", Fonts.Get(13f * s, true), Color.White, br2,
                 StringAlignment.Center, StringAlignment.Center);
-            _hits.Add(new Hit { R = br2, A = delegate { Close(); } });
+            _hits.Add(new Hit { R = br2, A = delegate { Quit(); } });
+        }
+
+        /// <summary>改动立即落盘并应用到悬浮条（面板没有“完成”，关掉面板 ≠ 丢掉改动）。</summary>
+        void Commit()
+        {
+            try { _cfg.Save(); } catch { }
+            _dirty = false;
+            _busy = true;
+            try { _owner.Reload(); } catch { } finally { _busy = false; }
+            // 切“在任务栏显示”时悬浮条会重建窗口并抢焦点，应用完把面板拉回前台
+            try { Activate(); BringToFront(); } catch { }
+        }
+
+        void Quit()
+        {
+            try { if (_dirty) { _cfg.Save(); } } catch { }
+            Application.Exit();
         }
 
         void SetOpacityFromX(float x)
@@ -1005,6 +1103,8 @@ namespace Radar
             if (f > 1) f = 1;
             _cfg.Opacity = 35 + (int)Math.Round(f * 65f);
             _dirty = true;
+            _busy = true;                 // 拖动时实时改悬浮条透明度，松手才落盘
+            try { _owner.Reload(); } catch { } finally { _busy = false; }
             Render();
         }
 
@@ -1033,7 +1133,11 @@ namespace Radar
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left) _sliderDragging = false;
+            if (e.Button == MouseButtons.Left && _sliderDragging)
+            {
+                _sliderDragging = false;
+                try { _cfg.Save(); _dirty = false; } catch { }
+            }
         }
     }
 }
