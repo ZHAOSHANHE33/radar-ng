@@ -242,6 +242,22 @@ namespace Radar
             return path;
         }
 
+        /// <summary>标准圆角矩形（四段正圆弧，不是超椭圆）——气泡、列表用它。</summary>
+        public static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            var path = new GraphicsPath();
+            float d = radius * 2f;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            if (d <= 1f) { path.AddRectangle(r); return path; }
+            path.AddArc(r.Left, r.Top, d, d, 180f, 90f);
+            path.AddArc(r.Right - d, r.Top, d, d, 270f, 90f);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0f, 90f);
+            path.AddArc(r.Left, r.Bottom - d, d, d, 90f, 90f);
+            path.CloseFigure();
+            return path;
+        }
+
         /// <summary>柔和外扩阴影（多层低透明度堆叠）。</summary>
         public static void SoftShadow(Graphics g, RectangleF r, float radius, int layers, float dy, Color c)
         {
