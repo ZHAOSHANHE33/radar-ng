@@ -126,6 +126,12 @@ namespace Radar
         RectangleF _hitCpu, _hitMem;
         bool _hitCpuOn, _hitMemOn;
 
+        // 贴边收起
+        const float STRIP_W = 8f;              // 收起后露出的宽度
+        bool _collapsed, _dockLeft;
+        Point _expLoc;
+        readonly Timer _hold = new Timer();
+
         public BarForm()
         {
             Cfg = AppCfg.Load();
@@ -145,7 +151,48 @@ namespace Radar
             };
             _timer.Start();
 
+            _hold.Interval = 420;
+            _hold.Tick += delegate { _hold.Stop(); AutoCollapse(); };
+
             Sample();
+        }
+
+        // ---------------- 贴边收起 ----------------
+        void AutoCollapse()
+        {
+            if (_collapsed || !Cfg.EdgeCollapse || _dragging) return;
+            var scr = Screen.FromControl(this).Bounds;
+            int margin = (int)Math.Round(14 * S);
+            int leftGap = Left - scr.Left;
+            int rightGap = scr.Right - (Left + Width);
+            if (leftGap <= margin) Collapse(true, scr);
+            else if (rightGap <= margin) Collapse(false, scr);
+        }
+
+        void Collapse(bool leftSide, Rectangle scr)
+        {
+            if (_collapsed) return;
+            _expLoc = Location;
+            _collapsed = true;
+            _dockLeft = leftSide;
+
+            int padX = (int)Math.Round(SHADOW_L * S);
+            int strip = (int)Math.Round(STRIP_W * S);
+            int h = (int)Math.Round((CARD_H + SHADOW_T + SHADOW_B) * S);
+            NewCanvas(strip + padX, h);
+            Location = leftSide
+                ? new Point(scr.Left - padX, Top)
+                : new Point(scr.Right - strip - padX, Top);
+            Render();
+        }
+
+        void Expand()
+        {
+            if (!_collapsed) return;
+            _collapsed = false;
+            ApplySize();
+            Location = _expLoc;
+            Render();
         }
 
         void ApplySize()
@@ -202,8 +249,10 @@ namespace Radar
             _timer.Interval = Math.Max(400, Cfg.RefreshMs);
             _net.NicName = string.IsNullOrEmpty(Cfg.Nic) ? "自动" : Cfg.Nic;
             if (_net.NicName == "自动") _net.AutoPick();
+            if (!Cfg.EdgeCollapse) Expand();
             ApplySize();
             Render();
+            AutoCollapse();
         }
 
         void Sample()
@@ -245,9 +294,24 @@ namespace Radar
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 g.Clear(Color.Transparent);
-                DrawAll(g);
+                if (_collapsed) DrawCollapsed(g);
+                else DrawAll(g);
             }
             Push();
+        }
+
+        /// <summary>收起态：只画一条贴在屏幕边缘的细竖条。</summary>
+        void DrawCollapsed(Graphics g)
+        {
+            float s = S;
+            var pill = new RectangleF(SHADOW_L * s, SHADOW_T * s, STRIP_W * s, CARD_H * s);
+            float radius = 4.5f * s;
+            Dw.SoftShadow(g, pill, radius, 4, 1.4f * s, Color.FromArgb(80, 45, 85, 145));
+            using (var path = Dw.Squircle(pill, radius))
+            using (var lg = new LinearGradientBrush(
+                new PointF(pill.Left, pill.Top), new PointF(pill.Left, pill.Bottom),
+                T.Accent0, T.Accent1))
+                g.FillPath(lg, path);
         }
 
         void DrawAll(Graphics g)
@@ -402,9 +466,25 @@ namespace Radar
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Left)
             {
+                if (_collapsed) { var pt = e.Location; Expand(); _drag = pt; _dragging = false; return; }
                 _drag = e.Location;
                 _dragging = false;
             }
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            _hold.Stop();
+            if (_collapsed) Expand();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_collapsed || !Cfg.EdgeCollapse) return;
+            _hold.Stop();
+            _hold.Start();
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -425,7 +505,8 @@ namespace Radar
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (_dragging) { _dragging = false; SavePos(); return; }
+            if (_dragging) { _dragging = false; SavePos(); AutoCollapse(); return; }
+            if (_collapsed) return;
 
             if (e.Button == MouseButtons.Left)
             {
@@ -496,6 +577,7 @@ namespace Radar
                 Location = new Point(wa.Right - Width - 40, wa.Top + 40);
             }
             Render();
+            AutoCollapse();
         }
     }
 
