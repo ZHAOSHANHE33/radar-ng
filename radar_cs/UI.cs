@@ -128,9 +128,10 @@ namespace Radar
 
         // 贴边收起
         const float STRIP_W = 8f;              // 收起后露出的宽度
-        bool _collapsed, _dockLeft;
-        Point _expLoc;
-        readonly Timer _hold = new Timer();
+        bool _collapsed, _docked, _dockLeftD;
+        Rectangle _dockScr;
+        int _outTicks;
+        readonly Timer _hover = new Timer();
 
         public BarForm()
         {
@@ -151,51 +152,15 @@ namespace Radar
             };
             _timer.Start();
 
-            _hold.Interval = 420;
-            _hold.Tick += delegate { _hold.Stop(); AutoCollapse(); };
+            _hover.Interval = 150;
+            _hover.Tick += delegate { HoverTick(); };
+            _hover.Start();
 
             Sample();
         }
 
         // ---------------- 贴边收起 ----------------
-        void AutoCollapse()
-        {
-            if (_collapsed || !Cfg.EdgeCollapse || _dragging) return;
-            var scr = Screen.FromControl(this).Bounds;
-            int margin = (int)Math.Round(14 * S);
-            int leftGap = Left - scr.Left;
-            int rightGap = scr.Right - (Left + Width);
-            if (leftGap <= margin) Collapse(true, scr);
-            else if (rightGap <= margin) Collapse(false, scr);
-        }
-
-        void Collapse(bool leftSide, Rectangle scr)
-        {
-            if (_collapsed) return;
-            _expLoc = Location;
-            _collapsed = true;
-            _dockLeft = leftSide;
-
-            int padX = (int)Math.Round(SHADOW_L * S);
-            int strip = (int)Math.Round(STRIP_W * S);
-            int h = (int)Math.Round((CARD_H + SHADOW_T + SHADOW_B) * S);
-            NewCanvas(strip + padX, h);
-            Location = leftSide
-                ? new Point(scr.Left - padX, Top)
-                : new Point(scr.Right - strip - padX, Top);
-            Render();
-        }
-
-        void Expand()
-        {
-            if (!_collapsed) return;
-            _collapsed = false;
-            ApplySize();
-            Location = _expLoc;
-            Render();
-        }
-
-        void ApplySize()
+        float ComputeCardW()
         {
             using (var bmp = new Bitmap(8, 8))
             using (var g = Graphics.FromImage(bmp))
@@ -203,7 +168,78 @@ namespace Radar
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 MeasureSlots(g, S);
             }
-            NewCanvas((int)Math.Round(_cardW + (SHADOW_L + SHADOW_R) * S),
+            return _cardW;
+        }
+
+        void TryDock()
+        {
+            if (_dragging) return;
+            if (!Cfg.EdgeCollapse) { UnDock(); return; }
+            var scr = Screen.FromControl(this).Bounds;
+            int margin = (int)Math.Round(14 * S);
+            if (Left - scr.Left <= margin) { _docked = true; _dockLeftD = true; _dockScr = scr; SetDockOpen(false); }
+            else if (scr.Right - (Left + Width) <= margin) { _docked = true; _dockLeftD = false; _dockScr = scr; SetDockOpen(false); }
+            else UnDock();
+        }
+
+        void UnDock()
+        {
+            if (!_docked) return;
+            _docked = false;
+            _collapsed = false;
+            _outTicks = 0;
+            float padX = SHADOW_L * S;
+            float cardW = ComputeCardW();
+            NewCanvas((int)Math.Round(cardW + (SHADOW_L + SHADOW_R) * S),
+                      (int)Math.Round((CARD_H + SHADOW_T + SHADOW_B) * S));
+            if (_dockLeftD) Location = new Point((int)Math.Round(_dockScr.Left - padX), Top);
+            else Location = new Point((int)Math.Round(_dockScr.Right - cardW - padX), Top);
+            Render();
+        }
+
+        /// <summary>贴边态：open=true 展开整条，false 只露一条细边。</summary>
+        void SetDockOpen(bool open)
+        {
+            if (!_docked) return;
+            float padX = SHADOW_L * S;
+            float content = open ? ComputeCardW() : STRIP_W * S;
+            _collapsed = !open;
+            _outTicks = 0;
+            NewCanvas((int)Math.Round(content + padX + SHADOW_R * S),
+                      (int)Math.Round((CARD_H + SHADOW_T + SHADOW_B) * S));
+            int x = _dockLeftD
+                ? (int)Math.Round(_dockScr.Left - padX)
+                : (int)Math.Round(_dockScr.Right - content - padX);
+            Location = new Point(x, Top);
+            Render();
+        }
+
+        /// <summary>悬停轮询：贴边时鼠标进入即展开，移出约 0.45s 后收起。</summary>
+        void HoverTick()
+        {
+            if (_dragging) return;
+            if (!_docked)
+            {
+                if (Cfg.EdgeCollapse) TryDock();
+                return;
+            }
+            var cp = PointToClient(Cursor.Position);
+            bool inside = cp.X >= 0 && cp.X < Width && cp.Y >= 0 && cp.Y < Height;
+            if (_collapsed)
+            {
+                if (inside) { SetDockOpen(true); }
+            }
+            else if (!inside)
+            {
+                if (++_outTicks >= 3) SetDockOpen(false);
+            }
+            else _outTicks = 0;
+        }
+
+        void ApplySize()
+        {
+            float cardW = ComputeCardW();
+            NewCanvas((int)Math.Round(cardW + (SHADOW_L + SHADOW_R) * S),
                       (int)Math.Round((CARD_H + SHADOW_T + SHADOW_B) * S));
             GlobalAlpha = (byte)Math.Max(60, Math.Min(255, Cfg.Opacity * 255 / 100));
         }
@@ -249,10 +285,9 @@ namespace Radar
             _timer.Interval = Math.Max(400, Cfg.RefreshMs);
             _net.NicName = string.IsNullOrEmpty(Cfg.Nic) ? "自动" : Cfg.Nic;
             if (_net.NicName == "自动") _net.AutoPick();
-            if (!Cfg.EdgeCollapse) Expand();
             ApplySize();
             Render();
-            AutoCollapse();
+            TryDock();
         }
 
         void Sample()
@@ -466,26 +501,12 @@ namespace Radar
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Left)
             {
-                if (_collapsed) { var pt = e.Location; Expand(); _drag = pt; _dragging = false; return; }
+                if (_collapsed) { SetDockOpen(true); _drag = e.Location; _dragging = false; return; }
                 _drag = e.Location;
                 _dragging = false;
             }
         }
 
-        protected override void OnMouseEnter(EventArgs e)
-        {
-            base.OnMouseEnter(e);
-            _hold.Stop();
-            if (_collapsed) Expand();
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            if (_collapsed || !Cfg.EdgeCollapse) return;
-            _hold.Stop();
-            _hold.Start();
-        }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
@@ -505,7 +526,7 @@ namespace Radar
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (_dragging) { _dragging = false; SavePos(); AutoCollapse(); return; }
+            if (_dragging) { _dragging = false; SavePos(); TryDock(); return; }
             if (_collapsed) return;
 
             if (e.Button == MouseButtons.Left)
@@ -577,7 +598,7 @@ namespace Radar
                 Location = new Point(wa.Right - Width - 40, wa.Top + 40);
             }
             Render();
-            AutoCollapse();
+            TryDock();
         }
     }
 
