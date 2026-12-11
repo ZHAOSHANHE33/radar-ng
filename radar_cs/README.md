@@ -29,7 +29,7 @@
 |---|---|
 | `Core.cs` | `Nat`（user32/gdi32/setupapi/hid 的 P/Invoke）、`Fonts`（内嵌字体加载）、`Theme`（5 套配色）、`Dw`（绘制辅助：Squircle / **Pill** / SoftShadow / Card / Text / Measure）、`SysMon`（CPU/内存采样）、`NetStat`（网速差分 + 虚拟网卡过滤）、`BatteryInfo` + `Logi`（HID++ 电量）、`Ops`（降载 CPU / 释放内存）、`AutoStart`（注册表自启） |
 | `UI.cs` | `LayeredForm`（分层窗口基类，`UpdateLayeredWindow` 推送位图）、`BarForm`（悬浮条：采样、绘制、贴边收起、点击/拖拽/滚轮）、`SettingsForm`（设置面板） |
-| `Program.cs` | `AppCfg`（ini 读写）、程序入口、托盘图标与右键菜单、电量后台线程 |
+| `Program.cs` | `AppCfg`（ini 读写）、程序入口、单实例互斥与"二次启动唤出"、电量后台线程。**没有托盘图标**（见第 6 节） |
 | `Radar.csproj` | `net48` / `WinExe` / `AnyCPU` / `Prefer32Bit=false` / 内嵌 `assets/OPPOSans-Subset.ttf` / `Microsoft.NETFramework.ReferenceAssemblies` 包（让非 Windows 也能编译） |
 | `app.manifest` + `app.ico` | DPI 感知声明 + 图标 |
 | `assets/OPPOSans-Subset.ttf` | OPPO Sans 4.0 子集，21.7 MB → 297 KB，只保留界面用到的字符，family 名 "OPPO Sans 4.0" |
@@ -127,10 +127,21 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 | 左键点 CPU 槽 | `TriggerCpu()`：把占用最高、非关键的前 6 个进程降到 `BelowNormal`，数值临时显示 `-N%`，2.2 s 后恢复实时值 |
 | 左键点内存槽 | `TriggerMem()`：对所有进程 `EmptyWorkingSet`（白名单跳过系统关键进程），显示 `+NM` |
 | 双击 | 同 `TriggerCpu()` |
-| 右键 | 打开设置面板（`OnDeactivate` 自动关闭） |
+| 右键 | 打开设置面板（`OnDeactivate` 自动关闭，但改配置期间 `_busy=true` 时不关） |
 | 滚轮 | 透明度 35↔100，步进 4，立即落盘 |
 | 左键拖动 | 位移 > 2px 才判定为拖拽；松手`SavePos()` + `TryDock()` |
-| 托盘 | 显示/隐藏、立即读电量、开机启动（勾选）、打开设置、退出 |
+| 面板底部「关闭」 | `Application.Exit()`，程序整体退出（自启项保留，下次开机照常起来） |
+
+### 没有托盘图标（照软媒雷达的做法）
+
+早期版本用 `NotifyIcon` 承担"程序存在证明 + 菜单入口 + 退出"，现在全部去掉：
+
+- 退出只有一条路：右键悬浮条 → 面板底部「关闭」。
+- 面板里所有开关**都是即时生效**：改完立刻 `Commit()`（`Cfg.Save()` + `BarForm.Reload()`），没有"完成/取消"，关掉面板不会丢改动。拖动透明度滑块时只应用不落盘，松手才写文件。
+- 「在任务栏显示」默认关（`ShowInTaskbar=false` + `WS_EX_TOOLWINDOW`）。打开后 `CreateParams` 改回 `WS_EX_APPWINDOW`，任务栏出现按钮 —— 这是"窗口跑到屏幕外找不回来"的兜底。
+- 「重置位置」在"显示项目"标题行右侧，把窗口挪回主屏右上角并落盘。
+- **二次启动唤出**：`RadarNG_Wake_7A3F` 是一个 `EventWaitHandle`。第二个实例拿不到 Mutex 时不静默退出，而是 `Set()` 这个事件后自己退出；第一个实例的 `radar-wake` 线程收到后调 `form.WakeUp()`（`Show` → 展开贴边态 → `IsOnScreen()` 不成立则 `ResetPosition()` → `Activate`）。
+- 启动时 `OnShown` 也会 `IsOnScreen()` 校验一次，拔掉外接屏/改过分辨率不会把窗口丢在屏幕外。
 
 **贴边收起**（`Cfg.EdgeCollapse`）：`_hover` 定时器 150 ms 轮询鼠标位置。拖到距屏幕左右边缘 ≤14px 时 `_docked=true` 并立刻收成 8px 细条；鼠标进入细条即展开；移出连续 3 个 tick（约 450 ms）再收起。`_dockLeftD` 记录贴的是哪一边。收起态由 `DrawCollapsed()` 单独绘制（只有一条渐变细条）。
 
@@ -147,7 +158,9 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 7. **字体**：`Fonts.Get(px)` 返回 `GraphicsUnit.Pixel` 字号；字体子集缺字会 fallback 到微软雅黑（字形不一致但不会乱码）。新增中文文案后需要重新跑子集化，否则可能缺字。
 8. **配置字段与 `AppCfg`**：加字段必须同时改 `Load()` 的 switch、`Save()` 的行数组，否则不落盘；字段名用下划线风格。
 9. **注册表自启**：值名固定 `RadarNG`，路径**带引号**；`AutoStart.Sync()` 在启动时对齐（路径变了自动改写，关掉了自动删除）。
-10. **单实例互斥**：调试时若发现"启动没反应"，先看是否已有实例在跑。
+10. **单实例互斥 + 唤出**：调试时若发现"启动没反应"，先看是否已有实例在跑；已有实例会被 `RadarNG_Wake_7A3F` 事件叫到前台，所以第二次启动**不是**没反应。
+11. **`ShowInTaskbar` 只能在 `CreateParams` 里成对处理**：`WS_EX_TOOLWINDOW` 和 `WS_EX_APPWINDOW` 必须二选一，同时带上会被 TOOLWINDOW 吃掉（窗口就永远不进任务栏）。
+12. **改配置会短暂抢焦点**：`Reload()` 里切任务栏样式会重建窗口，`SettingsForm` 必须靠 `_busy` 挡住 `OnDeactivate → Close()`，否则点一下开关面板就没了。
 
 ---
 
@@ -162,6 +175,7 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 | `edge_collapse` | false→true | 贴边收起 |
 | `show_cpu` / `show_mem` / `show_net` / `show_battery` | true | 分段显隐 |
 | `auto_start` | true | 开机自启（写注册表） |
+| `show_taskbar` | false | 在任务栏显示按钮（`WS_EX_APPWINDOW`），窗口丢失时的兜底 |
 | `nic` | 空 | 空=自动挑网卡，否则用网卡名（`NetStat.ListNics()` 的返回值） |
 | `refresh_ms` | 1000 | 采样间隔，最小 400 |
 | `x` / `y` | -1 | 上次位置，负数=默认放右上角 |
@@ -214,7 +228,7 @@ dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 rad
 另外三处"立刻打断等待"的触发器：
 1. `WM_DEVICECHANGE`（`BarForm.WndProc`）——插拔接收器、鼠标开关机；
 2. `SystemEvents.PowerModeChanged == Resume`——系统唤醒；
-3. 托盘"立即读电量"。
+3. 插拔接收器 / 开关机（`WM_DEVICECHANGE`）。
 
 等待用 `ManualResetEventSlim.Wait(delay)` 实现，所以事件到来时是**立即**重读，不是等定时器。
 首轮 0.5 s 就读一次，启动即出数。
