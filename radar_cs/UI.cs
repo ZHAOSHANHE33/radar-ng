@@ -101,7 +101,7 @@ namespace Radar
         const float CARD_H = 42f;
         const float PAD_L = 9f, PAD_R = 7f;
         const float SEG_GAP = 7f;              // 竖线两侧留白
-        const float RING_D = 34f;              // 电量环直径
+        const float RING_D = 30f;              // 电量环直径（精修版更轻量）
         const float SHADOW_L = 7f, SHADOW_T = 6f, SHADOW_R = 7f, SHADOW_B = 9f;
 
         float _cardW = 200f;                   // 实际卡片宽度（设备像素）
@@ -250,7 +250,7 @@ namespace Radar
         void MeasureSlots(Graphics g, float s)
         {
             var fTag = Fonts.Get(10.5f * s);
-            var fVal = Fonts.Get(19f * s, true);
+            var fVal = Fonts.Get(18f * s, true);
             var fNet = Fonts.Get(10.5f * s);
 
             float dotSpan = 10f * s;                                   // 圆点 + 间隙
@@ -355,9 +355,9 @@ namespace Radar
             MeasureSlots(g, s);
 
             var card = new RectangleF(SHADOW_L * s, SHADOW_T * s, _cardW, CARD_H * s);
-            float radius = 15f * s;
+            float radius = 14f * s;
 
-            Dw.SoftShadow(g, card, radius, 5, 2.4f * s, Color.FromArgb(90, 45, 85, 145));
+            Dw.SoftShadow(g, card, radius, 4, 2.2f * s, Color.FromArgb(70, 45, 85, 145));
             Dw.Card(g, card, T, radius);
 
             float cy = card.Top + card.Height / 2f;
@@ -366,13 +366,13 @@ namespace Radar
             bool any = false;
 
             var fTag = Fonts.Get(10.5f * s);
-            var fVal = Fonts.Get(19f * s, true);
+            var fVal = Fonts.Get(18f * s, true);
 
             // --- CPU ---
             if (Cfg.ShowCpu)
             {
                 string val = _cpuOv ?? (((int)Math.Round(_cpu)) + "%");
-                DrawMetric(g, x, cy, "CPU", val, T.Cpu0, T.Cpu1, T.Accent0, _slotCpu, fTag, fVal);
+                DrawMetric(g, x, cy, "CPU", val, T.Cpu0, T.Cpu1, T.Title, _slotCpu, fTag, fVal);
                 _hitCpu = new RectangleF(x, card.Top, _slotCpu, card.Height);
                 _hitCpuOn = true;
                 x += _slotCpu; any = true;
@@ -384,7 +384,7 @@ namespace Radar
             {
                 if (any) { DrawVLine(g, x + SEG_GAP * s, cy, s); x += sep; }
                 string val = _memOv ?? (((int)Math.Round(_mem)) + "%");
-                DrawMetric(g, x, cy, "内存", val, T.Mem0, T.Mem1, T.Mem0, _slotMem, fTag, fVal);
+                DrawMetric(g, x, cy, "内存", val, T.Mem0, T.Mem1, T.Title, _slotMem, fTag, fVal);
                 _hitMem = new RectangleF(x, card.Top, _slotMem, card.Height);
                 _hitMemOn = true;
                 x += _slotMem; any = true;
@@ -402,9 +402,9 @@ namespace Radar
                 float top = cy - lh;
 
                 Dw.Text(g, upS, f, T.Sub, new RectangleF(x, top, _slotNet, lh),
-                    StringAlignment.Near, StringAlignment.Center);
+                    StringAlignment.Center, StringAlignment.Center);
                 Dw.Text(g, dnS, f, T.Title, new RectangleF(x, top + lh, _slotNet, lh),
-                    StringAlignment.Near, StringAlignment.Center);
+                    StringAlignment.Center, StringAlignment.Center);
 
                 x += _slotNet; any = true;
             }
@@ -460,10 +460,10 @@ namespace Radar
 
         void DrawRing(Graphics g, RectangleF r, float s)
         {
-            float w = 3.3f * s;
+            float w = 2.5f * s;
             var arcR = new RectangleF(r.Left + w / 2, r.Top + w / 2, r.Width - w, r.Height - w);
 
-            using (var pen = new Pen(Color.FromArgb(55, 120, 145, 190), w))
+            using (var pen = new Pen(T.Dark ? Color.FromArgb(90, 110, 130, 160) : Color.FromArgb(255, 216, 226, 239), w))
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
@@ -474,11 +474,11 @@ namespace Radar
             int? pct = _bat != null ? _bat.Percent : null;
             bool charging = _bat != null && _bat.Charging;
 
-            if (pct == null) { ring = Color.FromArgb(200, 194, 204, 218); txt = Color.FromArgb(160, 154, 167, 186); }
-            else if (charging) { ring = ColorTranslator.FromHtml("#31c76a"); txt = ColorTranslator.FromHtml("#2a8f5a"); }
+            if (pct == null) { ring = Color.FromArgb(200, 194, 204, 218); txt = T.Sub; }
+            else if (charging) { ring = ColorTranslator.FromHtml("#31c76a"); txt = T.Title; }
             else if (pct.Value <= 20) { ring = ColorTranslator.FromHtml("#ff5d5d"); txt = ColorTranslator.FromHtml("#c0392b"); }
-            else if (pct.Value < 50) { ring = ColorTranslator.FromHtml("#ffae1a"); txt = ColorTranslator.FromHtml("#b8791a"); }
-            else { ring = ColorTranslator.FromHtml("#31c76a"); txt = ColorTranslator.FromHtml("#26945f"); }
+            else if (pct.Value < 50) { ring = ColorTranslator.FromHtml("#ffae1a"); txt = T.Title; }
+            else { ring = ColorTranslator.FromHtml("#31c76a"); txt = T.Title; }
 
             if (pct != null && pct.Value > 0)
             {
@@ -490,7 +490,7 @@ namespace Radar
                 }
             }
 
-            var f = Fonts.Get((pct != null ? 13f : 11f) * s, true);
+            var f = Fonts.Get((pct != null ? 11.5f : 10.5f) * s, true);
             Dw.Text(g, pct != null ? pct.Value.ToString() : "--", f, txt, r,
                 StringAlignment.Center, StringAlignment.Center);
         }
@@ -605,7 +605,7 @@ namespace Radar
     // ==================== 设置面板 ====================
     internal class SettingsForm : LayeredForm
     {
-        const float CARD_W = 218f, CARD_H = 336f;
+        const float CARD_W = 234f, CARD_H = 348f;
 
         readonly AppCfg _cfg;
         readonly BarForm _owner;
@@ -620,6 +620,8 @@ namespace Radar
 
         string[] _nics;
         bool _dirty;
+        RectangleF _sliderTrack;
+        bool _sliderDragging;
 
         public SettingsForm(AppCfg cfg, BarForm owner)
         {
@@ -664,11 +666,10 @@ namespace Radar
 
         void Sec(Graphics g, float x, float y, float w, float h)
         {
-            using (var p = Dw.Squircle(new RectangleF(x, y, w, h), 13f * S))
-            using (var br = new SolidBrush(_t.Dark
-                ? Color.FromArgb(24, 255, 255, 255)
-                : Color.FromArgb(140, 255, 255, 255)))
-                g.FillPath(br, p);
+            // 精修版：不再绘制分组卡片，只用细分割线保持连续面板。
+            float s = S;
+            using (var pen = new Pen(_t.Dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(90, 216, 226, 239), 1f))
+                g.DrawLine(pen, x + 2f * s, y + h, x + w - 2f * s, y + h);
         }
 
         void Toggle(Graphics g, float x, float y, bool on, Action act)
@@ -692,7 +693,9 @@ namespace Radar
             using (var br = new SolidBrush(Color.White))
                 g.FillEllipse(br, cx - 7.5f * s, r.Top + 3f * s, 15f * s, 15f * s);
 
-            _hits.Add(new Hit { R = r, A = act });
+            var hit = r;
+            hit.Inflate(4f * s, 5f * s);
+            _hits.Add(new Hit { R = hit, A = act });
         }
 
         void Render()
@@ -716,9 +719,9 @@ namespace Radar
             float s = S;
             float ox = 8f * s, oy = 8f * s;
             var card = new RectangleF(ox, oy, CARD_W * s, CARD_H * s);
-            float radius = 17f * s;
+            float radius = 16f * s;
 
-            Dw.SoftShadow(g, card, radius, 5, 2.4f * s, Color.FromArgb(80, 45, 85, 145));
+            Dw.SoftShadow(g, card, radius, 4, 2.2f * s, Color.FromArgb(65, 45, 85, 145));
             Dw.Card(g, card, _t, radius);
 
             float x = card.Left + 12f * s;
@@ -787,7 +790,7 @@ namespace Radar
             // ---- 分组3：网卡 + 透明度 ----
             float h3 = 76f * s;
             Sec(g, x, y, w, h3);
-            Dw.Text(g, "流量网卡（点击切换）", fSub, _t.Sub,
+            Dw.Text(g, "流量网卡", fSub, _t.Sub,
                 new RectangleF(x + 11f * s, y + 5f * s, w - 22f * s, 15f * s),
                 StringAlignment.Near, StringAlignment.Center);
 
@@ -845,16 +848,7 @@ namespace Radar
             using (var br = new SolidBrush(Color.White))
                 g.FillEllipse(br, knob);
 
-            _hits.Add(new Hit
-            {
-                R = new RectangleF(trackR.Left, trackR.Top - 8f * s, trackR.Width, 18f * s),
-                A = delegate
-                {
-                    _cfg.Opacity += 10;
-                    if (_cfg.Opacity > 100) _cfg.Opacity = 35;
-                    _dirty = true; Render();
-                }
-            });
+            _sliderTrack = new RectangleF(trackR.Left, trackR.Top - 10f * s, trackR.Width, 24f * s);
             y += h3 + 7f * s;
 
             // ---- 分组4：显示项目（2×2）----
@@ -907,14 +901,43 @@ namespace Radar
             _hits.Add(new Hit { R = br2, A = delegate { Close(); } });
         }
 
+        void SetOpacityFromX(float x)
+        {
+            if (_sliderTrack.Width <= 0) return;
+            float f = (x - _sliderTrack.Left) / _sliderTrack.Width;
+            if (f < 0) f = 0;
+            if (f > 1) f = 1;
+            _cfg.Opacity = 35 + (int)Math.Round(f * 65f);
+            _dirty = true;
+            Render();
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
+            if (_sliderTrack.Contains(e.X, e.Y))
+            {
+                _sliderDragging = true;
+                SetOpacityFromX(e.X);
+                return;
+            }
             for (int i = _hits.Count - 1; i >= 0; i--)
             {
                 if (_hits[i].R.Contains(e.X, e.Y)) { _hits[i].A(); return; }
             }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_sliderDragging) SetOpacityFromX(e.X);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left) _sliderDragging = false;
         }
     }
 }
