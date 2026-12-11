@@ -1,40 +1,264 @@
-# 系统雷达 v2（C# / .NET Framework 4.8）
+# 雷达（Radar）— 桌面系统监控悬浮条
 
-仿软媒雷达的桌面横向监控条：CPU / 内存 / 上下行网速 / 罗技鼠标电量，
-点击数值可降载 CPU、释放内存。全部 GDI+ 自绘，每像素透明分层窗口。
+> 仿软媒雷达的横向紧凑条：**CPU / 内存 / 上下行网速 / 罗技鼠标电量**，点 CPU 数值降载、点内存数值释放。
+> 全部 GDI+ 自绘 + 每像素透明分层窗口，单文件 exe ≈ 391 KB，**无 .NET 之外任何依赖**，不需要安装运行库（Win10 1903+ / Win11 自带 .NET Framework 4.8）。
 
-## 为什么用 C#
+本文件面向**接手的开发者或 AI**：包含架构、坐标系、UI 规格、配置项、HID++ 协议细节、以及一堆"改了会踩坑"的不变量。**动手改代码前请先读第 7 节的不变量清单。**
 
-Python + PySide6 打包出来 38 MB（Qt6 那套 DLL 就要 25 MB），
-换成 C# + .NET Framework 4.8（Win10 1903+ / Win11 系统自带，无需装运行库），
-单文件 exe 只有几百 KB。
+---
 
-## 功能
+## 1. 项目现状
 
-| 项目 | 说明 |
+| 项 | 值 |
 |---|---|
-| CPU | `GetSystemTimes` 差分，无性能计数器开销 |
-| 内存 | `GlobalMemoryStatusEx` |
-| 网速 | `NetworkInterface.GetIPv4Statistics` 差分，自动跳过虚拟网卡 |
-| 电量 | HID++ 2.0（`hid.dll` + SetupAPI），支持 0x1004 / 0x1000 / 0x1001 |
-| 点击 CPU 数值 | 高占用非关键进程降到 BelowNormal 优先级 |
-| 点击内存数值 | `EmptyWorkingSet` 清理工作集 |
-| 右键 | 设置面板（配色 / 网卡 / 透明度 / 显示项目） |
-| 滚轮 | 调整整体透明度 |
-| 托盘 | 显示隐藏 / 立即读电量 / 设置 / 退出 |
+| 语言 / 框架 | C# / .NET Framework 4.8（`net48`），WinForms 仅为壳，界面全自绘 |
+| 代码量 | `Core.cs` 866 行 / `UI.cs` 963 行 / `Program.cs` 231 行 |
+| 产物 | `bin/Release/net48/Radar.exe`，约 391 KB（字体已内嵌） |
+| 交付位置 | `C:\Users\18062\Desktop\radar\雷达.exe`（替换这个文件即为更新） |
+| 配置 | `%APPDATA%\RadarNG\config.ini`（首次运行自动生成） |
+| 单实例 | 互斥量 `RadarNG_SingleInstance_7A3F`，第二个实例直接退出 |
+| 远程仓库 | `github.com/ZHAOSHANHE33/radar-ng`，构建 workflow：`.github/workflows/build-cs.yml` |
 
-## 字体
+历史包袱：`radar_ng/`（上级目录）是**已废弃的 Python + PySide6 版本**，打包 38 MB，只作备份，不要再改。`_fix*.py`、`_layout_patch.py`、`_dock_v2.py`、`_render_design.py`、`DESIGN_V4*` 都是一次性脚本/设计稿，可删。
 
-`assets/OPPOSans-Subset.ttf` 是 OPPO Sans 4.0 的子集（原字体 21.7 MB → 297 KB），
-只保留界面用到的 518 个字符，以嵌入资源方式编进 exe。
+---
 
-## 构建
+## 2. 文件职责
+
+| 文件 | 内容 |
+|---|---|
+| `Core.cs` | `Nat`（user32/gdi32/setupapi/hid 的 P/Invoke）、`Fonts`（内嵌字体加载）、`Theme`（5 套配色）、`Dw`（绘制辅助：Squircle / **Pill** / SoftShadow / Card / Text / Measure）、`SysMon`（CPU/内存采样）、`NetStat`（网速差分 + 虚拟网卡过滤）、`BatteryInfo` + `Logi`（HID++ 电量）、`Ops`（降载 CPU / 释放内存）、`AutoStart`（注册表自启） |
+| `UI.cs` | `LayeredForm`（分层窗口基类，`UpdateLayeredWindow` 推送位图）、`BarForm`（悬浮条：采样、绘制、贴边收起、点击/拖拽/滚轮）、`SettingsForm`（设置面板） |
+| `Program.cs` | `AppCfg`（ini 读写）、程序入口、托盘图标与右键菜单、电量后台线程 |
+| `Radar.csproj` | `net48` / `WinExe` / `AnyCPU` / `Prefer32Bit=false` / 内嵌 `assets/OPPOSans-Subset.ttf` / `Microsoft.NETFramework.ReferenceAssemblies` 包（让非 Windows 也能编译） |
+| `app.manifest` + `app.ico` | DPI 感知声明 + 图标 |
+| `assets/OPPOSans-Subset.ttf` | OPPO Sans 4.0 子集，21.7 MB → 297 KB，只保留界面用到的字符，family 名 "OPPO Sans 4.0" |
+
+---
+
+## 3. 构建 / 发布链路
+
+### 本地构建（推荐，最快）
+
+本目录下的 `.dotnet/` 是便携版 .NET SDK 8.0.428，**不要提交到仓库**：
 
 ```bash
-dotnet build Radar.csproj -c Release
+cd radar_cs
+./.dotnet/dotnet.exe build Radar.csproj -c Release -p:DebugType=none -p:DebugSymbols=false
 # 产物: bin/Release/net48/Radar.exe
 ```
 
-## 配置
+注意：直接用系统 `MSBuild.exe` / `csc.exe` 可能被安全策略拦截，用上面的 `dotnet.exe` 即可。
 
-`%APPDATA%\RadarNG\config.ini`，首次运行自动生成。
+### GitHub Actions（用于"官方产物"）
+
+push 到 `main` 且改动命中 `radar_cs/**` 或 workflow 文件时自动触发，也可手动 `workflow_dispatch`：
+
+```
+dotnet build Radar.csproj -c Release → 上传 artifact "Radar-CS"（路径 radar_cs/bin/Release/net48/Radar.exe）
+```
+
+`_push.py` 是现成的推送器（走 Contents API，逐个文件 PUT 后 dispatch），`_watch.py` 是老版本的轮询+下载脚本。下载 artifact 时**遇到 302 到 objects.githubusercontent.com 必须去掉 Authorization 头**，否则 401（已踩过）。
+
+> 2026-12-11 曾出现全部 `startup_failure`（连最小 workflow 也失败），是 GitHub 侧临时故障，重试即恢复；遇到同类现象先怀疑平台，不要改代码。
+
+### 部署
+
+把新 exe 复制到 `C:\Users\18062\Desktop\radar\雷达.exe`（覆盖），杀掉旧进程再启动。注册表自启项在程序下次启动时自动指向新路径，无需手工改。
+
+---
+
+## 4. 绘制模型（理解这层才能改 UI）
+
+1. **坐标系**：所有尺寸常量都是 **96 DPI 基准值**，绘制时统一乘 `S`（`S = DeviceDpi / 96f`）。改尺寸只改常量，不要写死像素。
+2. **每帧流程**：`Timer.Tick → Sample() → Render() → Push()`。
+   - `Sample()` 只更新数值（CPU/内存/网速），`Render()` 清空 `Bitmap Canvas` 后整体重绘，`Push()` 用 `UpdateLayeredWindow(ULW_ALPHA)` 把位图贴到屏幕上。
+   - 没有控件树、没有布局引擎：**所有位置都是手算坐标**。
+3. **窗口样式**：`WS_EX_LAYERED | WS_EX_TOOLWINDOW`（不进 Alt+Tab、不占任务栏），`FormBorderStyle.None`，`BackColor = Black` 只为让 DWM 不画背景，真实内容全靠 `Canvas` 位图。
+4. **画布尺寸**：`NewCanvas(w,h)` 会同时改 `ClientSize`。位图尺寸必须等于窗口客户区，否则 `UpdateLayeredWindow` 会拉伸/裁剪。内容变化（比如关掉电量段）必须重新 `ApplySize()`。
+5. **整体透明度**：`GlobalAlpha`（0-255）作用于 `BLENDFUNCTION.SourceConstantAlpha`，与位图 per-pixel alpha 叠加。悬浮条由 `Cfg.Opacity` 驱动（35-100%），设置面板固定 255。
+
+---
+
+## 5. UI 规格
+
+### 悬浮条（`BarForm`，96 DPI 基准）
+
+| 常量 | 值 | 说明 |
+|---|---|---|
+| `CARD_H` | 42 | 卡片高度 |
+| `PAD_L` / `PAD_R` | 9 / 7 | 左右内边距 |
+| `SEG_GAP` | 7 | 竖分割线两侧留白 |
+| `RING_D` | 30 | 电量环外径 |
+| `SHADOW_L/T/R/B` | 7/6/7/9 | 窗口留给阴影的边距，卡片圆角 14 |
+| `STRIP_W` | 8 | 贴边收起后露出的细条宽度 |
+
+**布局槽宽是"固定"的**：`MeasureSlots()` 用样本字符串（`"100%"`、`"↓ 88.88 M/s"`、`"CPU"`+圆点）算出 `_slotCpu/_slotMem/_slotNet`，各区块在槽内居中绘制。
+👉 这样 `9%` 和 `100%` 切换时整条宽度和相邻区块不会左右跳动——**改文字/字号必须同步改样本字符串**，否则会重现"数值位数变化导致抖动"这个 bug。
+
+字号：标签 10.5 / 数值 18 粗 / 流量 10.5 / 环内 11.5 粗（数值超宽时降到 15 粗）。
+
+顺序（左→右）：`CPU` → 竖线 → `内存` → 竖线 → `↑ 上行`（上排，Sub 色）/ `↓ 下行`（下排，Title 色）→ 竖线 → 电量环。
+无"网络"字样，只有 ↑↓ 箭头；环内显示百分比，`--` 表示未检测到。
+
+### 设置面板（`SettingsForm`）
+
+`CARD_W = 234`、`CARD_H = 396`，卡片内边距 11，圆角 16，窗口四周各留 8 给阴影。
+四组 + 底部按钮，高度分别是 `h1=91`（3 行开关）、`h2=54`（配色 5 个圆点）、`h3=76`（网卡 + 透明度滑杆）、`h4=80`（显示项目 2×2），按钮高 32。
+**`CARD_H` 与内部高度是手工联动的**：增加一行就同时加高度，否则底部空白/溢出。
+
+### 开关（照软媒雷达逐像素复刻，勿随意改）
+
+| 项 | 值 |
+|---|---|
+| 胶囊 | 43 × 23，端点半径 11.5（**必须用 `Dw.Pill()`**，两端正半圆） |
+| 开 / 关轨道 | `#2D97DE` / `#A9A9A9`，实心无渐变 |
+| 白球 | 直径 19，内缩 2（左端/右端贴边）；外圈 1px、alpha 30 的暗边 |
+| 行距 | 胶囊垂直间距 5（`TG_GAP`），行 pitch = 28 |
+
+`Dw.Squircle()` 是**超椭圆（n=4）**，画胶囊会显方；按钮/胶囊一律用 `Dw.Pill()`。
+
+---
+
+## 6. 交互与状态机
+
+| 操作 | 行为 |
+|---|---|
+| 左键点 CPU 槽 | `TriggerCpu()`：把占用最高、非关键的前 6 个进程降到 `BelowNormal`，数值临时显示 `-N%`，2.2 s 后恢复实时值 |
+| 左键点内存槽 | `TriggerMem()`：对所有进程 `EmptyWorkingSet`（白名单跳过系统关键进程），显示 `+NM` |
+| 双击 | 同 `TriggerCpu()` |
+| 右键 | 打开设置面板（`OnDeactivate` 自动关闭） |
+| 滚轮 | 透明度 35↔100，步进 4，立即落盘 |
+| 左键拖动 | 位移 > 2px 才判定为拖拽；松手`SavePos()` + `TryDock()` |
+| 托盘 | 显示/隐藏、立即读电量、开机启动（勾选）、打开设置、退出 |
+
+**贴边收起**（`Cfg.EdgeCollapse`）：`_hover` 定时器 150 ms 轮询鼠标位置。拖到距屏幕左右边缘 ≤14px 时 `_docked=true` 并立刻收成 8px 细条；鼠标进入细条即展开；移出连续 3 个 tick（约 450 ms）再收起。`_dockLeftD` 记录贴的是哪一边。收起态由 `DrawCollapsed()` 单独绘制（只有一条渐变细条）。
+
+---
+
+## 7. 不变量 / 踩坑清单（改代码前必读）
+
+1. **胶囊圆角**：用 `Dw.Pill()`，不要用 `Dw.Squircle()`。超椭圆两端会偏方（用户为此返工过一次）。
+2. **槽宽固定**：`MeasureSlots()` 的样本字符串必须覆盖最大宽度，否则数值位数变化时整条会抖。
+3. **`CARD_H` 与内部布局手工联动**：改任何一组 `hN` 都要同步 `CARD_H`，然后用截图确认底部不空/不溢出。
+4. **`NewCanvas` 会改 `ClientSize`**：内容是动态宽度，`Cfg.ShowBattery=false` 时必须重新 `ApplySize()`，否则窗口比内容宽（历史 bug）。
+5. **DPI**：`SetProcessDpiAwareness(2)` 必须在建窗之前；所有坐标乘 `S`；`DeviceDpi` 在窗口创建后才有值。
+6. **透明窗口不要用 `BackColor`/`OnPaint`**：`OnPaint` 被禁用，一切走 `Canvas` + `Push()`。想局部刷新也只能整帧重绘。
+7. **字体**：`Fonts.Get(px)` 返回 `GraphicsUnit.Pixel` 字号；字体子集缺字会 fallback 到微软雅黑（字形不一致但不会乱码）。新增中文文案后需要重新跑子集化，否则可能缺字。
+8. **配置字段与 `AppCfg`**：加字段必须同时改 `Load()` 的 switch、`Save()` 的行数组，否则不落盘；字段名用下划线风格。
+9. **注册表自启**：值名固定 `RadarNG`，路径**带引号**；`AutoStart.Sync()` 在启动时对齐（路径变了自动改写，关掉了自动删除）。
+10. **单实例互斥**：调试时若发现"启动没反应"，先看是否已有实例在跑。
+
+---
+
+## 8. 配置项（`%APPDATA%\RadarNG\config.ini`）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `theme` | 0 | 0 水生蓝 / 1 曜石黑 / 2 霞光粉 / 3 薄荷青 / 4 暖阳橙 |
+| `opacity` | 100 | 35-100，作用到 `GlobalAlpha` |
+| `always_on_top` | true | `TopMost` |
+| `lock_pos` | false | 预留（当前未使用） |
+| `edge_collapse` | false→true | 贴边收起 |
+| `show_cpu` / `show_mem` / `show_net` / `show_battery` | true | 分段显隐 |
+| `auto_start` | true | 开机自启（写注册表） |
+| `nic` | 空 | 空=自动挑网卡，否则用网卡名（`NetStat.ListNics()` 的返回值） |
+| `refresh_ms` | 1000 | 采样间隔，最小 400 |
+| `x` / `y` | -1 | 上次位置，负数=默认放右上角 |
+
+---
+
+## 9. 罗技电量（HID++ 2.0，手写实现，无 hidapi 依赖）
+
+### 实现路径（`Logi.Read()`）
+
+1. `SetupDiGetClassDevs(HID)` 枚举所有 HID 接口 → `CreateFile` → `HidD_GetAttributes` 过滤 `VID == 0x046D`。
+2. 逐个打开，设备索引依次试 `0x01,0x02,0x03`（Unified Receiver 的三个通道），找不到再试 `0x04,0x05,0x06,0xFF,0x00`。
+3. 每个索引按 feature 顺序尝试：
+
+| Feature | 函数 | 解析 | 说明 |
+|---|---|---|---|
+| `0x1004` UnifiedBattery | func 1 | `percent=r[4]`，`charging=r[5]&0x01` | 优先，现代设备 |
+| `0x1000` BatteryStatus | func 0 | `percent=r[4]`，`charging=r[5]&0x04` | 老设备 |
+| `0x1001` BatteryVoltage | func 0 | `mv=(r[4]<<8)|r[5]`，按电压曲线插值成百分比 | 兜底，`Source="0x1001估算"` |
+
+4. 报文格式：long report `0x11`，`swId=0x0B`，20 字节；feature index 通过 `0x0000/featureIndex` 查询。
+
+### 状态机（`BatteryMonitor`，参照两个开源项目后自行设计）
+
+`Logi.Read(out bool logiPresent)` 只负责"读到什么"；**判状态的是 `BatteryMonitor.Update(reading, logiPresent)`**：
+
+| 状态 | 触发条件 | 环的显示 | tooltip |
+|---|---|---|---|
+| `Charging` | 读到数据且 `charging == true` | 绿色进度环 + **百分比旁一枚闪电** | `G502 37% 充电中，约 42%/小时` |
+| `Online` | 读到数据 | ≤15% 红、≤30% 橙、否则绿 | `G502 87%`（低电时加"（低电量）"） |
+| `Sleeping` | 有接收器但读不到，且失联时长 < `OffAfter`(5 min) | **灰色虚线圈** + 淡显最后读数 | `G502 休眠中（最后 42%），动一下鼠标即可唤醒` |
+| `Off` | 有接收器、失联 ≥ 5 min（或从未读到过） | 极淡实环 + `--` | `G502 已关闭或超出范围（最后 42%）` |
+| `NoReceiver` | 一个罗技 HID 接口都没枚举到 | 浅灰环 + `--` | `未检测到罗技接收器…` |
+
+要点：
+- **休眠 ≠ 0%**：休眠时继续显示最后已知值（淡显），不会突然变成 `--` 或 0。
+- **充电速率**：充电期间用两次采样的百分比差 ÷ 时间差估算 `%/小时`，指数平滑（`new*0.6+old*0.4`），少于 1 分钟的采样不参与，异常值（<0 或 >400）丢弃。
+- 状态机跑在**后台线程**（只改字段，不碰 GDI+），UI 侧 `RefreshBatteryUi()` 只负责 `Render()` + 换 tooltip。
+
+### 轮询策略（自适应 + 事件驱动）
+
+不再是固定 8 秒：
+
+| 状态 | 间隔 |
+|---|---|
+| 充电中 | **10 s**（要看充到多少） |
+| 在线 | **60 s**（电量是慢变量，1%/几分钟级） |
+| 休眠 / 关闭 / 无接收器 | **30 s** 重试 |
+
+另外三处"立刻打断等待"的触发器：
+1. `WM_DEVICECHANGE`（`BarForm.WndProc`）——插拔接收器、鼠标开关机；
+2. `SystemEvents.PowerModeChanged == Resume`——系统唤醒；
+3. 托盘"立即读电量"。
+
+等待用 `ManualResetEventSlim.Wait(delay)` 实现，所以事件到来时是**立即**重读，不是等定时器。
+首轮 0.5 s 就读一次，启动即出数。
+
+> 关于耗电：一次查询是 20 字节 HID++ 报文，PC 侧开销可忽略；真正可能有成本的是"唤醒无线链路"。开源实现里 Kamio 在线时 1 s 一轮、GearPower 默认 30-60 s，说明**秒级不会把鼠标耗干**，但也没必要——电量百分比 60 s 粒度完全够，充电时再加密到 10 s。
+
+### 已知限制 / 注意
+
+- 每轮都重新枚举 SetupAPI（约几 ms），这是轮询的主要开销来源，不是 HID 读写本身。
+- **充电时可能读不到**：G502 等设备插线后从接收器切到直连 USB，接收器仍枚举但不再应答。此时界面会进 `Sleeping`，靠 30 s 重试或插拔事件恢复。若后续要更稳，可在"读失败但接口还在"时缩短重试到 5 s。
+- 电压曲线 `Curve` 是通用锂电近似（3300 mV → 0%，4200 mV → 100%），仅作 `0x1001` 兜底。
+- G HUB / Options+ 独占设备时可能拿不到句柄，读不到按失联处理。
+- `SwId = 0x0B`，多程序同时使用 HID++ 时可能互相抢应答。
+
+### 开源项目参考（2026-12 查证，供以后扩展）
+
+**Kamio-m/logi-batter-display**：在线 1 s / 离线 2 s 的定时器 + 鼠标活动节流（已连接 2 s、未找到 10 s）+ 插拔事件 6 次 250 ms burst + `PoweredOffAfterSeconds` 区分关机与休眠 + 充电速率平滑；插线切直连时每 5 s 重扫设备并保留旧记录。
+
+**XAVIER0229/GearPower**：自动刷新 30 s / 60 s / 5 min / 关闭，注册表 + 本地缓存（30 天）；充电 / 休眠 / 低电量是三个独立视觉状态，托盘图标"未充电且最低电量优先"。
+
+本项目的取舍：**没有鼠标活动检测**（我们的条常驻显示，且电量不需要那么实时），只保留状态机 + 自适应间隔 + 三个事件触发；视觉上把三个状态压进 30 px 的环里（闪电 / 虚线圈 / 淡显）。
+
+## 10. 已知问题 / 待办
+
+- [x] 充电 / 休眠 / 关闭 / 低电量 四态可视（闪电、虚线圈、淡显、红橙绿）
+- [x] 自适应轮询（10 s / 60 s / 30 s）+ 插拔 / 唤醒 / 手动 三类事件触发
+- [ ] 读失败但接口仍在时，把重试从 30 s 缩到 5 s（充电切直连场景）
+- [ ] 鼠标活动检测（`WH_MOUSE_LL` 太重，可考虑 `GetLastInputInfo` 粗判）
+- [ ] 多屏不同 DPI / 运行中改缩放未处理
+- [ ] 设置面板无"关于/版本号"
+- [ ] `lock_pos` 配置项未实现
+
+---
+
+## 11. 验证手段
+
+改完 UI **必须截图确认**，不要靠脑补：
+
+```powershell
+# 会临时改写 config.ini（放到屏幕中部、关贴边），启动 exe、右键开面板、整窗截图，结束时还原
+$env:SHOT_NAME = "SHOT_XXX.png"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\shot_settings.ps1
+```
+
+`shot_settings.ps1` 用 `EnumWindows` 按 PID 找窗口 + `CopyFromScreen` 截图（分层窗口截图必须走屏幕拷贝，`PrintWindow` 抓不到 `UpdateLayeredWindow` 的内容）。`test_*.ps1` 是历史调试脚本（点击命中、hover 展开等），可参考但别依赖。
+
+想看像素级差异就用 Python 读 PNG 做剖面统计（本项目 UI 验收的常用手法：比较轨道色、胶囊宽高、白球直径、行 pitch）。
