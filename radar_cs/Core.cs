@@ -203,16 +203,27 @@ namespace Radar
         public static float Resolve(float configured)
         {
             if (configured > 0f) return configured;
+
+            // 自动倍率 = 「屏幕物理宽度 / 1080p 基准」÷「系统缩放」。
+            // 效果：无论 Windows 缩放是 100% 还是 150/200%，界面在 4K 屏上的
+            // 物理尺寸都保持在 1080p 的 ~1.3 倍，足够清晰可读。
+            // 旧版只在 dpi<=96 时放大，4K@150% 会被跳过——这是不可读的根因。
+            float physW = 1920f;
             uint dpi = 96;
-            try { dpi = Nat.GetDpiForSystem(); } catch { }
-            bool fourK = false;
             try
             {
                 foreach (var sc in Screen.AllScreens)
-                    if (sc.Bounds.Width >= 3500) { fourK = true; break; }
+                    if (sc.Bounds.Width > physW) physW = sc.Bounds.Width;
             }
             catch { }
-            return fourK && dpi <= 96 ? 2f : 1f;
+            try { dpi = Nat.GetDpiForSystem(); } catch { }
+
+            float need = physW / 1920f * 1.3f;   // 4K -> 2.6x 目标视觉倍率
+            float have = dpi / 96f;              // 系统已经缩放的倍数
+            float f = need / have;
+            if (f < 1f) f = 1f;
+            if (f > 3f) f = 3f;
+            return f;
         }
 
         public static float Cycle(float configured)
@@ -565,6 +576,21 @@ namespace Radar
         const byte SW_ID = 0x0B;
         const byte REPORT_LONG = 0x11;
 
+        // 轻量诊断日志：只在 %APPDATA%\RadarNG\battery.log 写最近若干行，便于排查读不到电量的原因
+        static void Diag(string s)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadarNG");
+                Directory.CreateDirectory(dir);
+                string f = Path.Combine(dir, "battery.log");
+                var fi = new FileInfo(f);
+                if (fi.Exists && fi.Length > 120000) File.WriteAllText(f, "");
+                File.AppendAllText(f, DateTime.Now.ToString("MM-dd HH:mm:ss") + " " + s + Environment.NewLine);
+            }
+            catch { }
+        }
+
         const ushort F_ROOT = 0x0000;
         const ushort F_NAME = 0x0005;
         const ushort F_BATTERY_STATUS = 0x1000;
@@ -660,6 +686,14 @@ namespace Radar
                 }
                 finally { Nat.CloseHandle(h); }
             }
+            // HID++ 长报表(0x11)只在 usage=2 的 vendor 集合上收发（接收器 path 里的 "Col02"）。
+            // 把该接口排到最前，命中后立刻返回，避免逐个接口空等超时。
+            logi.Sort(delegate (string a, string b)
+            {
+                bool a2 = a.IndexOf("Col02", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool b2 = b.IndexOf("Col02", StringComparison.OrdinalIgnoreCase) >= 0;
+                return b2.CompareTo(a2);
+            });
             return logi;
         }
 
@@ -832,9 +866,14 @@ namespace Radar
             logiPresent = false;
             List<string> paths;
             try { paths = FindLogiPaths(); }
-            catch { return null; }
-            if (paths.Count == 0) return null;
+            catch (Exception ex) { Diag("FindLogiPaths 异常: " + ex.Message); return null; }
+            if (paths.Count == 0)
+            {
+                Diag("未枚举到罗技 HID++ 接口");
+                return null;
+            }
             logiPresent = true;
+            Diag("枚举到 " + paths.Count + " 个候选接口");
 
             foreach (var path in paths)
             {
@@ -843,18 +882,23 @@ namespace Radar
                 try
                 {
                     // 接收器配对槽位通常从 1 开始；直连设备用 0xFF / 0x00。
-                    // 原来在 di==0x03 时 break，导致直连设备永远读不到。
                     byte[] idxs = { 0x01, 0x02, 0x03, 0xFF, 0x00, 0x04, 0x05, 0x06 };
                     foreach (byte di in idxs)
                     {
                         BatteryInfo bi = null;
-                        try { bi = ReadIndex(h, di); } catch { }
-                        if (bi != null) return bi;
+                        try { bi = ReadIndex(h, di); }
+                        catch (Exception ex) { Diag("  ReadIndex di=" + di.ToString("X2") + " 异常: " + ex.Message); }
+                        if (bi != null)
+                        {
+                            Diag("OK di=" + di.ToString("X2") + " " + bi.Percent + "% " + bi.Source + " " + bi.Name);
+                            return bi;
+                        }
                     }
                 }
                 catch { }
                 finally { Nat.CloseHandle(h); }
             }
+            Diag("所有接口/槽位都未读到电量（鼠标可能已休眠或接收器被 G HUB 占用）");
             return null;
         }
     }
