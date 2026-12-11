@@ -15,8 +15,8 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <Product>雷达</Product>
     <AssemblyTitle>雷达</AssemblyTitle>
-    <FileVersion>2.0.0.0</FileVersion>
-    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.1.0.0</FileVersion>
+    <AssemblyVersion>2.1.0.0</AssemblyVersion>
     <Company>Radar NG</Company>
     <NeutralLanguage>zh-CN</NeutralLanguage>
     <Deterministic>true</Deterministic>
