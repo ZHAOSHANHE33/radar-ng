@@ -315,8 +315,9 @@ namespace Radar
         ToastForm _toast;                      // 点击反馈气泡（复用同一个窗口，不抢焦点）
 
         // 可点击区域
-        RectangleF _hitCpu, _hitMem;
-        bool _hitCpuOn, _hitMemOn;
+        RectangleF _hitCpu, _hitMem, _hitNet;
+        bool _hitCpuOn, _hitMemOn, _hitNetOn;
+        NetListForm _netForm;                  // 双击流量段打开的进程网速列表
 
         // 贴边收起
         const float STRIP_W = 8f;              // 收起后露出的宽度
@@ -660,6 +661,8 @@ namespace Radar
             if (Cfg.ShowNet)
             {
                 if (any) { DrawVLine(g, x + SEG_GAP * s, cy, s); x += sep; }
+                _hitNet = new RectangleF(x, card.Top, _slotNet, card.Height);
+                _hitNetOn = true;
                 var f = Fonts.Get(10.5f * s);
                 string upS = "↑ " + NetStat.Fmt(_net.UpBytes);
                 string dnS = "↓ " + NetStat.Fmt(_net.DownBytes);
@@ -673,6 +676,7 @@ namespace Radar
 
                 x += _slotNet; any = true;
             }
+            else _hitNetOn = false;
 
             // --- 电量环 ---
             if (Cfg.ShowBattery)
@@ -881,7 +885,21 @@ namespace Radar
         protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
             base.OnMouseDoubleClick(e);
-            if (e.Button == MouseButtons.Left) TriggerCpu();
+            if (e.Button != MouseButtons.Left) return;
+            if (_hitNetOn && _hitNet.Contains(e.X, e.Y)) { OpenNetList(); return; }
+            TriggerCpu();
+        }
+
+        /// <summary>双击流量段：打开进程网速列表；已打开则拉到前台。</summary>
+        void OpenNetList()
+        {
+            if (_netForm != null && !_netForm.IsDisposed)
+            {
+                try { _netForm.Activate(); } catch { }
+                return;
+            }
+            _netForm = new NetListForm(this, T);
+            _netForm.ShowAt(new Point(Left + Width - 20, Top + 20));
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
