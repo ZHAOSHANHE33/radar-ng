@@ -774,4 +774,81 @@ namespace Radar
             return n;
         }
     }
+
+    // ============================== 开机启动 ==============================
+    /// <summary>用 HKCU\...\Run 实现开机自启（免管理员，绿色免安装）。</summary>
+    internal static class AutoStart
+    {
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string ValName = "RadarNG";
+
+        public static string ExePath
+        {
+            get
+            {
+                try
+                {
+                    var asm = System.Reflection.Assembly.GetEntryAssembly();
+                    if (asm != null) return asm.Location;
+                }
+                catch { }
+                try { return Process.GetCurrentProcess().MainModule.FileName; }
+                catch { return null; }
+            }
+        }
+
+        static string RegValue
+        {
+            get { return "\"" + ExePath + "\""; }
+        }
+
+        /// <summary>注册表里是否已有本程序的自启项。</summary>
+        public static bool IsEnabled()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
+                {
+                    if (k == null) return false;
+                    var v = k.GetValue(ValName) as string;
+                    return !string.IsNullOrEmpty(v);
+                }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>写 / 删自启项，返回是否成功。</summary>
+        public static bool Apply(bool on)
+        {
+            string exe = ExePath;
+            if (string.IsNullOrEmpty(exe)) return false;
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (k == null) return false;
+                    if (on) k.SetValue(ValName, RegValue, Microsoft.Win32.RegistryValueKind.String);
+                    else if (k.GetValue(ValName) != null) k.DeleteValue(ValName, false);
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>启动时对齐：想让开就写（顺便修正被移动过的路径），想让关就删。</summary>
+        public static void Sync(bool want)
+        {
+            try
+            {
+                if (!want) { Apply(false); return; }
+                string exe = ExePath;
+                if (string.IsNullOrEmpty(exe)) return;
+                string cur = null;
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
+                    if (k != null) cur = k.GetValue(ValName) as string;
+                if (!string.Equals(cur, RegValue, StringComparison.OrdinalIgnoreCase)) Apply(true);
+            }
+            catch { }
+        }
+    }
 }
