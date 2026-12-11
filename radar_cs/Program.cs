@@ -1,6 +1,7 @@
 // Program.cs — 配置 / 入口 / 单实例唤出 / 电量后台线程（无托盘图标，退出走面板底部“关闭”）
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -26,6 +27,7 @@ namespace Radar
         public bool ShowTaskbar = false;
         public string Nic = null;
         public int RefreshMs = 1000;
+        public float UiScale = 0f;      // 0=自动，1/1.25/1.5/2=手动倍率
         public int X = -1;
         public int Y = -1;
 
@@ -69,6 +71,7 @@ namespace Radar
                         case "show_taskbar": c.ShowTaskbar = B(v, c.ShowTaskbar); break;
                         case "nic": c.Nic = string.IsNullOrEmpty(v) ? null : v; break;
                         case "refresh_ms": c.RefreshMs = I(v, c.RefreshMs); break;
+                        case "ui_scale": c.UiScale = F(v, c.UiScale); break;
                         case "x": c.X = I(v, c.X); break;
                         case "y": c.Y = I(v, c.Y); break;
                     }
@@ -80,6 +83,11 @@ namespace Radar
 
         static int I(string s, int d) { int r; return int.TryParse(s, out r) ? r : d; }
         static bool B(string s, bool d) { bool r; return bool.TryParse(s, out r) ? r : d; }
+        static float F(string s, float d)
+        {
+            float r;
+            return float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out r) ? r : d;
+        }
 
         public void Save()
         {
@@ -99,6 +107,7 @@ namespace Radar
                 lines.Add("show_taskbar=" + ShowTaskbar);
                 lines.Add("nic=" + (Nic ?? ""));
                 lines.Add("refresh_ms=" + RefreshMs);
+                lines.Add("ui_scale=" + UiScale.ToString("0.##", CultureInfo.InvariantCulture));
                 lines.Add("x=" + X);
                 lines.Add("y=" + Y);
                 File.WriteAllLines(FilePath, lines.ToArray());
@@ -160,6 +169,7 @@ namespace Radar
 
                 // 开机自启对齐（路径被移动过时自动修正）
                 var cfg0 = AppCfg.Load();
+                UiScale.Factor = UiScale.Resolve(cfg0.UiScale);
                 AutoStart.Sync(cfg0.AutoStart);
 
                 var form = new BarForm();

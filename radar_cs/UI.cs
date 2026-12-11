@@ -24,7 +24,8 @@ namespace Radar
             BackColor = Color.Black;
         }
 
-        protected float S { get { return DeviceDpi / 96f; } }
+        // DPI 缩放之外再乘界面倍率：4K@100% 时 DPI 仍是 96，需要额外放大
+        protected float S { get { return DeviceDpi / 96f * UiScale.Factor; } }
 
         protected override CreateParams CreateParams
         {
@@ -1025,7 +1026,7 @@ namespace Radar
     // ==================== 设置面板 ====================
     internal class SettingsForm : LayeredForm
     {
-        const float CARD_W = 234f, CARD_H = 424f;
+        const float CARD_W = 234f, CARD_H = 448f;
 
         readonly AppCfg _cfg;
         readonly BarForm _owner;
@@ -1055,6 +1056,8 @@ namespace Radar
 
         public void ShowAt(Point screenPt)
         {
+            // 先建句柄，DeviceDpi 才是所在屏幕的真实 DPI（否则按 96 算，面板会偏小）
+            if (!IsHandleCreated) CreateHandle();
             EnsureSize(CARD_W, CARD_H, 16f, 16f);
             var wa = Screen.FromPoint(screenPt).WorkingArea;
             int x = screenPt.X - Width;
@@ -1239,8 +1242,8 @@ namespace Radar
             }
             y += h2 + 7f * s;
 
-            // ---- 分组3：网卡 + 透明度 ----
-            float h3 = 76f * s;
+            // ---- 分组3：网卡 + 透明度 + 界面大小 ----
+            float h3 = 100f * s;
             Sec(g, x, y, w, h3);
             Dw.Text(g, "流量网卡", fSub, _t.Sub,
                 new RectangleF(x + 11f * s, y + 5f * s, w - 22f * s, 15f * s),
@@ -1301,6 +1304,22 @@ namespace Radar
                 g.FillEllipse(br, knob);
 
             _sliderTrack = new RectangleF(trackR.Left, trackR.Top - 10f * s, trackR.Width, 24f * s);
+
+            // 界面大小：自动 / 100% / 125% / 150% / 200%，点一下循环
+            Dw.Text(g, "界面大小  " + UiScale.Label(_cfg.UiScale), fSub, _t.Sub,
+                new RectangleF(x + 11f * s, y + 79f * s, w - 22f * s, 15f * s),
+                StringAlignment.Near, StringAlignment.Center);
+            _hits.Add(new Hit
+            {
+                R = new RectangleF(x + 11f * s, y + 77f * s, w - 22f * s, 19f * s),
+                A = delegate
+                {
+                    _cfg.UiScale = UiScale.Cycle(_cfg.UiScale);
+                    UiScale.Factor = UiScale.Resolve(_cfg.UiScale);
+                    EnsureSize(CARD_W, CARD_H, 16f, 16f);
+                    Commit(); Render();
+                }
+            });
             y += h3 + 7f * s;
 
             // ---- 分组4：显示项目（2×2）----

@@ -241,6 +241,7 @@ git tag v2.1.0 && git push origin v2.1.0      # 或走 API 创建 refs/tags/v2.1
 | `show_taskbar` | false | 在任务栏显示按钮（`WS_EX_APPWINDOW`），窗口丢失时的兜底 |
 | `nic` | 空 | 空=自动挑网卡，否则用网卡名（`NetStat.ListNics()` 的返回值） |
 | `refresh_ms` | 1000 | 采样间隔，最小 400 |
+| `ui_scale` | 0 | 界面倍率：0=自动（4K@100% 时用 2 倍），1 / 1.25 / 1.5 / 2=手动；设置面板「界面大小」点击循环 |
 | `x` / `y` | -1 | 上次位置，负数=默认放右上角 |
 
 ---
@@ -259,7 +260,10 @@ git tag v2.1.0 && git push origin v2.1.0      # 或走 API 创建 refs/tags/v2.1
 | `0x1000` BatteryStatus | func 0 | `percent=r[4]`，`charging=r[5]&0x04` | 老设备 |
 | `0x1001` BatteryVoltage | func 0 | `mv=(r[4]<<8)|r[5]`，按电压曲线插值成百分比 | 兜底，`Source="0x1001估算"` |
 
-4. 报文格式：long report `0x11`，`swId=0x0B`，20 字节；feature index 通过 `0x0000/featureIndex` 查询。
+4. 报文格式：long report `0x11`，20 字节。**byte3 高 4 位是 function、低 4 位是 software id**（`(func<<4)|swId`，`swId=0x0B`）；写反会收到 `feature=0xFF / error=0x07 (InvalidFunctionId)`，表现为"完全读不到电量"。
+5. feature index 必须通过 `0x0000` 的 **function 0** 查询；function 1 返回的是协议版本 `4.2`，早期版本误把它当索引，导致 0x1001 被解析成 4，同样读不到。索引 0 = 该设备不支持此 feature（G502 LIGHTSPEED 就没有 0x1004/0x1000，只有 0x1001）。
+6. 应答数据从 byte4 起；状态字节在 **byte6**（0x1000/0x1004：1/2/4 表示充电中/近满/慢充；0x1001：bit7 外接电源、低 2 位 00 表示充电中）。byte5 是粗档位，不是状态。
+7. HID 必须按枚举到的 **path** 打开（同一接收器有多个集合，只有 usage page `0xFF00` 的厂商集合走 HID++）；读写用 overlapped + `CancelIoEx` 超时，鼠标休眠时不能同步阻塞。
 
 ### 状态机（`BatteryMonitor`，参照两个开源项目后自行设计）
 
@@ -321,7 +325,7 @@ git tag v2.1.0 && git push origin v2.1.0      # 或走 API 创建 refs/tags/v2.1
 - [ ] 读失败但接口仍在时，把重试从 30 s 缩到 5 s（充电切直连场景）
 - [ ] 鼠标活动检测（`WH_MOUSE_LL` 太重，可考虑 `GetLastInputInfo` 粗判）
 - [x] 多屏不同 DPI / 运行中改缩放（`WM_DPICHANGED` → `Relayout()`）
-- [ ] 4K@100% 缩放下条子偏小（按 96 DPI 基准等比，物理尺寸与 1080p 一致）；如需更大可加"缩放倍率"配置项
+- [x] 4K@100% 缩放下条子偏小：`ui_scale` 配置项 + 设置面板「界面大小」，4K@100% 自动 2 倍
 - [ ] 设置面板无"关于/版本号"
 - [ ] `lock_pos` 配置项未实现
 

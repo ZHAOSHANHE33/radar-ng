@@ -78,8 +78,9 @@ def _is_logitech_interface(dev):
 def _request(handle, dev_index, feature_index, func, params=b"", timeout=900):
     """发一条 HID++ 2.0 长报文并返回应答字节串。"""
     params = bytes(params)[:16].ljust(16, b"\x00")
+    # HID++ 2.0: byte3 高 4 位是 function，低 4 位是 software id（原来写反）
     report = bytes([REPORT_ID_LONG, dev_index, feature_index,
-                    ((SOFTWARE_ID << 4) | (func & 0x0F)) & 0xFF]) + params
+                    (((func & 0x0F) << 4) | (SOFTWARE_ID & 0x0F)) & 0xFF]) + params
     try:
         handle.write(report)
         return handle.read(20, timeout_ms=timeout)
@@ -88,10 +89,14 @@ def _request(handle, dev_index, feature_index, func, params=b"", timeout=900):
 
 
 def _feature_index(handle, dev_index, feature_id):
-    """通过 Root(0x0000) 的 getFeature 拿到特性索引。"""
+    """通过 Root(0x0000) 的 getFeature(function 0) 拿到特性索引。
+
+    function 1 返回的是协议版本(4.2)，以前误当成索引，导致所有特性都被
+    解析成索引 4。索引 0 表示设备不支持该特性。
+    """
     params = bytes([(feature_id >> 8) & 0xFF, feature_id & 0xFF])
-    r = _request(handle, dev_index, 0x00, 1, params)
-    if r and len(r) >= 5 and not (r[3] & 0x80):
+    r = _request(handle, dev_index, 0x00, 0, params)
+    if r and len(r) >= 5 and r[2] != 0xFF and r[4] != 0:
         return r[4]
     return None
 
@@ -101,7 +106,7 @@ def _device_name(handle, dev_index):
     if not idx:
         return None
     r = _request(handle, dev_index, idx, 1)
-    if not r or len(r) < 6 or (r[3] & 0x80):
+    if not r or len(r) < 6 or r[2] == 0xFF:
         return None
     raw = r[4:20]
     name = bytes(raw).split(b"\x00")[0]
@@ -112,17 +117,25 @@ def _device_name(handle, dev_index):
 
 
 def _read_index(handle, dev_index):
-    """尝试从某个 device index 读取电量，返回 BatteryResult 或 None。"""
+    """尝试从某个 device index 读取电量，返回 BatteryResult 或 None。
+
+    应答数据从 byte4 开始，状态字节在 byte6（byte5 是 coarse level）。
+    状态值 1/2/4 = 充电中 / 接近充满 / 慢充。
+    """
+    def charging_by_status(st):
+        return st in (1, 2, 4)
+
     # 优先 Unified Battery 0x1004（func 1 才是状态）
     idx = _feature_index(handle, dev_index, FEATURE_UNIFIED_BATTERY)
     if idx:
         r = _request(handle, dev_index, idx, 1)
-        if r and len(r) >= 5 and not (r[3] & 0x80):
+        if r and len(r) >= 5:
             percent = r[4]
+            status = r[6] if len(r) >= 7 else 0
+            if percent == 0 and len(r) >= 6:
+                percent = {1: 10, 2: 30, 4: 75, 8: 100}.get(r[5], 0)
             if 0 <= percent <= 100:
-                status = r[5] if len(r) >= 6 else 0
-                charging = bool(status & 0x01)
-                return BatteryResult(percent=percent, charging=charging,
+                return BatteryResult(percent=percent, charging=charging_by_status(status),
                                      name=_device_name(handle, dev_index),
                                      source="0x1004")
 
@@ -130,33 +143,34 @@ def _read_index(handle, dev_index):
     idx = _feature_index(handle, dev_index, FEATURE_BATTERY_STATUS)
     if idx:
         r = _request(handle, dev_index, idx, 0)
-        if r and len(r) >= 5 and not (r[3] & 0x80):
-            percent = r[4]
+        if r and len(r) >= 5:
+            status = r[6] if len(r) >= 7 else 0
+            percent = 100 if r[4] == 0 and status == 3 else r[4]
             if 0 <= percent <= 100:
-                status = r[5] if len(r) >= 6 else 0
-                charging = bool(status & 0x04)
-                return BatteryResult(percent=percent, charging=charging,
+                return BatteryResult(percent=percent, charging=charging_by_status(status),
                                      name=_device_name(handle, dev_index),
                                      source="0x1000")
 
-    # 最后 Battery Voltage 0x1001（func 0，返回大端毫伏）
+    # 最后 Battery Voltage 0x1001（func 0，返回大端毫伏）—— G502 LIGHTSPEED 走这条
     idx = _feature_index(handle, dev_index, FEATURE_BATTERY_VOLTAGE)
     if idx:
         r = _request(handle, dev_index, idx, 0)
-        if r and len(r) >= 6 and not (r[3] & 0x80):
+        if r and len(r) >= 7:
             mv = (r[4] << 8) | r[5]
+            flags = r[6]
             if 2500 < mv < 5000:
                 return BatteryResult(percent=voltage_to_percent(mv), voltage=mv,
-                                     charging=False,
+                                     charging=(flags & 0x80) != 0 and (flags & 0x03) == 0,
                                      name=_device_name(handle, dev_index),
                                      source="0x1001(估算)")
     return None
 
 
-def read_battery(name_contains="g502"):
+def read_battery(name_contains=None):
     """
     读取一次罗技鼠标电量。返回 BatteryResult；读不到返回 None。
     每次调用都重新枚举 HID，天然支持热插拔。
+    默认不过滤名称：任何支持 HID++ 电池特性的罗技鼠标都可读。
     """
     try:
         devices = hid.enumerate()
@@ -173,8 +187,9 @@ def read_battery(name_contains="g502"):
             pid = d.get("product_id", 0)
             try:
                 handle = hid.device()
-                handle.open(d["vendor_id"], pid,
-                            serial_number=d.get("serial_number"))
+                # 必须按 path 打开：同一个接收器有多个 HID 集合，open(vid,pid)
+                # 只会命中第一个（标准鼠标集合），HID++ 报文发到那里没有应答。
+                handle.open_path(d["path"])
             except Exception:
                 handle = None
                 continue
@@ -224,8 +239,7 @@ def probe():
         h = None
         try:
             h = hid.device()
-            h.open(d["vendor_id"], d["product_id"],
-                   serial_number=d.get("serial_number"))
+            h.open_path(d["path"])
             for di in [0x01, 0x02, 0x03, 0x00, 0xFF]:
                 name = _device_name(h, di)
                 res = _read_index(h, di)

@@ -7,6 +7,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
 using System.Net.NetworkInformation;
+using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -97,6 +98,50 @@ namespace Radar
         public static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, IntPtr ov);
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr h);
+
+        // ---------- 异步 HID 读写（避免无应答时把电量线程永久卡死） ----------
+        [StructLayout(LayoutKind.Sequential)]
+        public struct OVERLAPPED
+        {
+            public IntPtr Internal, InternalHigh;
+            public int Offset, OffsetHigh;
+            public IntPtr hEvent;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr CreateEvent(IntPtr sa, bool manualReset, bool initialState, string name);
+        [DllImport("kernel32.dll")]
+        public static extern uint WaitForSingleObject(IntPtr h, uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetOverlappedResult(IntPtr h, ref OVERLAPPED ov, out int transferred, bool wait);
+        [DllImport("kernel32.dll")]
+        public static extern bool ResetEvent(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CancelIoEx(IntPtr h, IntPtr ov);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, ref OVERLAPPED ov);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadFile(IntPtr h, byte[] buf, int n, out int read, ref OVERLAPPED ov);
+
+        [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
+
+        // ---------- HID 设备能力（按 Usage Page 过滤，避开 G HUB 虚拟设备） ----------
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HIDP_CAPS
+        {
+            public ushort Usage, UsagePage;
+            public ushort InputReportByteLength, OutputReportByteLength, FeatureReportByteLength;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)] public ushort[] Reserved;
+            public ushort NumberLinkCollectionNodes;
+            public ushort NumberInputButtonCaps, NumberInputValueCaps, NumberInputDataIndices;
+            public ushort NumberOutputButtonCaps, NumberOutputValueCaps, NumberOutputDataIndices;
+            public ushort NumberFeatureButtonCaps, NumberFeatureValueCaps, NumberFeatureDataIndices;
+        }
+
+        [DllImport("hid.dll")] public static extern bool HidD_GetPreparsedData(IntPtr h, ref IntPtr data);
+        [DllImport("hid.dll")] public static extern bool HidD_FreePreparsedData(IntPtr data);
+        [DllImport("hid.dll")] public static extern int HidP_GetCaps(IntPtr data, ref HIDP_CAPS caps);
     }
 
     // ============================== 字体 ==============================
@@ -143,6 +188,46 @@ namespace Radar
             catch { }
             return new Font("Microsoft YaHei", px, bold ? FontStyle.Bold : FontStyle.Regular,
                             GraphicsUnit.Pixel);
+        }
+    }
+
+    // ============================== 界面倍率 ==============================
+    /// <summary>
+    /// 4K@100% 下 DPI 仍是 96，按 96 基准绘制的条子物理尺寸和 1080p 一样，看起来极小。
+    /// UiScale 在 DPI 缩放之外再乘一个倍率；0 = 自动（检测到 4K 且系统 DPI≤96 时用 200%）。
+    /// </summary>
+    internal static class UiScale
+    {
+        public static float Factor = 1f;
+
+        public static float Resolve(float configured)
+        {
+            if (configured > 0f) return configured;
+            uint dpi = 96;
+            try { dpi = Nat.GetDpiForSystem(); } catch { }
+            bool fourK = false;
+            try
+            {
+                foreach (var sc in Screen.AllScreens)
+                    if (sc.Bounds.Width >= 3500) { fourK = true; break; }
+            }
+            catch { }
+            return fourK && dpi <= 96 ? 2f : 1f;
+        }
+
+        public static float Cycle(float configured)
+        {
+            float[] steps = { 0f, 1f, 1.25f, 1.5f, 2f };
+            int i = 0;
+            for (int k = 0; k < steps.Length; k++)
+                if (Math.Abs(steps[k] - configured) < 0.01f) { i = k; break; }
+            return steps[(i + 1) % steps.Length];
+        }
+
+        public static string Label(float configured)
+        {
+            if (configured <= 0f) return "自动 (" + Math.Round(Resolve(0f) * 100) + "%)";
+            return Math.Round(configured * 100) + "%";
         }
     }
 
@@ -542,17 +627,35 @@ namespace Radar
             }
             finally { Nat.SetupDiDestroyDeviceInfoList(set); }
 
-            // 只留罗技设备
+            // 只留罗技的 HID++ 厂商集合。G HUB 虚拟键盘等同 VID 设备没有 HID++ 通道，
+            // 以前会被当成候选逐个试，遇到同步读就直接卡死。
             var logi = new List<string>();
             foreach (var p in paths)
             {
-                IntPtr h = Nat.CreateFile(p, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // read/write share, OPEN_EXISTING
+                IntPtr h = Nat.CreateFile(p, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // 仅查询属性
                 if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
                 try
                 {
                     var attr = new Nat.HIDD_ATTRIBUTES();
                     attr.Size = Marshal.SizeOf(typeof(Nat.HIDD_ATTRIBUTES));
-                    if (Nat.HidD_GetAttributes(h, ref attr) && attr.VendorID == LOGI_VID)
+                    if (!Nat.HidD_GetAttributes(h, ref attr) || attr.VendorID != LOGI_VID) continue;
+                    if (attr.ProductID == 0xC232) continue;                 // G HUB Virtual Keyboard
+
+                    bool vendor = false;
+                    IntPtr pp = IntPtr.Zero;
+                    try
+                    {
+                        if (Nat.HidD_GetPreparsedData(h, ref pp))
+                        {
+                            var caps = new Nat.HIDP_CAPS();
+                            vendor = Nat.HidP_GetCaps(pp, ref caps) == 0 && caps.UsagePage == 0xFF00;
+                        }
+                    }
+                    catch { }
+                    finally { if (pp != IntPtr.Zero) Nat.HidD_FreePreparsedData(pp); }
+
+                    if (vendor || attr.ProductID == 0xC08D || attr.ProductID == 0xC08F ||
+                        attr.ProductID == 0xC081 || attr.ProductID == 0xC07F || attr.ProductID == 0xC24A)
                         logi.Add(p);
                 }
                 finally { Nat.CloseHandle(h); }
@@ -562,36 +665,64 @@ namespace Radar
 
         static IntPtr Open(string path)
         {
-            IntPtr h = Nat.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            // FILE_FLAG_OVERLAPPED：读超时靠 CancelIoEx 打断，鼠标休眠时不会把线程挂死
+            IntPtr h = Nat.CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
             if (h == IntPtr.Zero || h == new IntPtr(-1)) return IntPtr.Zero;
             Nat.HidD_SetNumInputBuffers(h, 64);
             return h;
         }
 
-        static byte[] Request(IntPtr h, byte devIdx, byte featIdx, byte func, byte[] pars)
+        /// <summary>带超时的 HID 读写。ERROR_IO_PENDING=997，WAIT_TIMEOUT=0x80。</summary>
+        static bool Io(IntPtr h, byte[] buf, int len, bool write, int timeoutMs, out int done)
+        {
+            done = 0;
+            IntPtr ev = Nat.CreateEvent(IntPtr.Zero, true, false, null);
+            if (ev == IntPtr.Zero) return false;
+            var ov = new Nat.OVERLAPPED(); ov.hEvent = ev;
+            bool ok = write
+                ? Nat.WriteFile(h, buf, len, out done, ref ov)
+                : Nat.ReadFile(h, buf, len, out done, ref ov);
+            if (!ok && Marshal.GetLastWin32Error() == 997)
+            {
+                if (Nat.WaitForSingleObject(ev, (uint)timeoutMs) == 0x80)
+                {
+                    Nat.CancelIoEx(h, IntPtr.Zero);
+                    Nat.CloseHandle(ev);
+                    return false;
+                }
+                ok = Nat.GetOverlappedResult(h, ref ov, out done, false);
+            }
+            Nat.CloseHandle(ev);
+            return ok;
+        }
+
+        static byte[] Request(IntPtr h, byte devIdx, byte featIdx, byte func, byte[] pars, int timeoutMs = 900)
         {
             var rep = new byte[20];
             rep[0] = REPORT_LONG;
             rep[1] = devIdx;
             rep[2] = featIdx;
-            rep[3] = (byte)((SW_ID << 4) | (func & 0x0F));
+            // HID++ 2.0：byte3 高 4 位 = function，低 4 位 = software id（原来写反了）
+            rep[3] = (byte)(((func & 0x0F) << 4) | (SW_ID & 0x0F));
             if (pars != null)
                 for (int i = 0; i < pars.Length && i < 16; i++) rep[4 + i] = pars[i];
 
-            int written;
-            if (!Nat.WriteFile(h, rep, rep.Length, out written, IntPtr.Zero)) return null;
+            int n;
+            if (!Io(h, rep, rep.Length, true, timeoutMs, out n)) return null;
 
             var buf = new byte[20];
-            int read;
-            if (!Nat.ReadFile(h, buf, buf.Length, out read, IntPtr.Zero)) return null;
-            if (read < 4) return null;
+            if (!Io(h, buf, buf.Length, false, timeoutMs, out n) || n < 5) return null;
+            if (buf[2] == 0xFF) return null;                    // HID++ 错误应答：feature index 0xFF
+            if (buf[1] != devIdx || buf[3] != rep[3]) return null; // 串包 / 别人的回复
             return buf;
         }
 
         static int? FeatureIndex(IntPtr h, byte devIdx, ushort featureId)
         {
-            var r = Request(h, devIdx, 0x00, 1, new[] { (byte)(featureId >> 8), (byte)(featureId & 0xFF) });
-            if (r == null || (r[3] & 0x80) != 0) return null;
+            // Root(0x0000) 的 getFeature 是 function 0；function 1 返回协议版本(4.2)，
+            // 原来把它当索引用，导致每个 feature 都被解析成索引 4。
+            var r = Request(h, devIdx, 0x00, 0, new[] { (byte)(featureId >> 8), (byte)(featureId & 0xFF) });
+            if (r == null || r[4] == 0) return null;             // 0 = 设备不支持该 feature
             return r[4];
         }
 
@@ -614,17 +745,30 @@ namespace Radar
 
         static BatteryInfo ReadIndex(IntPtr h, byte devIdx)
         {
+            // 应答数据从 byte4 开始；状态字节在 byte6（原来误用了 byte5）
+            Func<int, bool> chargingByStatus = st => st == 1 || st == 2 || st == 4; // 充电/近满/慢充
+
             // 1) Unified Battery 0x1004 func 1
             int? fi = FeatureIndex(h, devIdx, F_UNIFIED_BATTERY);
             if (fi != null)
             {
                 var r = Request(h, devIdx, (byte)fi.Value, 1, null);
-                if (r != null && (r[3] & 0x80) == 0 && r[4] <= 100)
+                if (r != null && r[4] <= 100)
                 {
+                    int pct = r[4];
+                    int st = r.Length >= 7 ? r[6] : 0;
+                    // 没有电量计时 byte0=0，用固件粗档位兜底
+                    if (pct == 0 && r.Length >= 6)
+                    {
+                        if (r[5] == 1) pct = 10;
+                        else if (r[5] == 2) pct = 30;
+                        else if (r[5] == 4) pct = 75;
+                        else if (r[5] == 8) pct = 100;
+                    }
                     return new BatteryInfo
                     {
-                        Percent = r[4],
-                        Charging = (r[5] & 0x01) != 0,
+                        Percent = pct,
+                        Charging = chargingByStatus(st),
                         Name = DeviceName(h, devIdx),
                         Source = "0x1004"
                     };
@@ -636,32 +780,37 @@ namespace Radar
             if (fi != null)
             {
                 var r = Request(h, devIdx, (byte)fi.Value, 0, null);
-                if (r != null && (r[3] & 0x80) == 0 && r[4] <= 100)
+                if (r != null && r[4] <= 100)
                 {
+                    int st = r.Length >= 7 ? r[6] : 0;
+                    int pct = r[4] == 0 && st == 3 ? 100 : r[4];
                     return new BatteryInfo
                     {
-                        Percent = r[4],
-                        Charging = (r[5] & 0x04) != 0,
+                        Percent = pct,
+                        Charging = chargingByStatus(st),
                         Name = DeviceName(h, devIdx),
                         Source = "0x1000"
                     };
                 }
             }
 
-            // 3) Battery Voltage 0x1001 func 0
+            // 3) Battery Voltage 0x1001 func 0 —— G502 LIGHTSPEED 实际走这条
             fi = FeatureIndex(h, devIdx, F_BATTERY_VOLTAGE);
             if (fi != null)
             {
-                var r = Request(h, devIdx, (byte)fi.Value, 0, null);
-                if (r != null && (r[3] & 0x80) == 0)
+                var r = Request(h, devIdx, (byte)fi.Value, 0, null, 1500);
+                if (r != null && r.Length >= 7)
                 {
                     int mv = (r[4] << 8) | r[5];
+                    int flags = r[6];
                     if (mv > 2500 && mv < 5000)
                     {
                         return new BatteryInfo
                         {
                             Percent = VoltageToPercent(mv),
                             Voltage = mv,
+                            // bit7 = 外接电源，低 2 位 = 00 表示正在充电
+                            Charging = (flags & 0x80) != 0 && (flags & 0x03) == 0,
                             Name = DeviceName(h, devIdx),
                             Source = "0x1001估算"
                         };
@@ -693,13 +842,14 @@ namespace Radar
                 if (h == IntPtr.Zero) continue;
                 try
                 {
-                    byte[] idxs = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xFF, 0x00 };
+                    // 接收器配对槽位通常从 1 开始；直连设备用 0xFF / 0x00。
+                    // 原来在 di==0x03 时 break，导致直连设备永远读不到。
+                    byte[] idxs = { 0x01, 0x02, 0x03, 0xFF, 0x00, 0x04, 0x05, 0x06 };
                     foreach (byte di in idxs)
                     {
                         BatteryInfo bi = null;
                         try { bi = ReadIndex(h, di); } catch { }
                         if (bi != null) return bi;
-                        if (di == 0x03) break;   // 接收器最多 3 个通道就够，避免太久
                     }
                 }
                 catch { }
